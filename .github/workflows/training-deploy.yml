@@ -54,6 +54,7 @@ jobs:
             tests.test_mcp_contracts \
             tests.test_qa_repair_loop \
             tests.test_mlops_safety_guard \
+            tests.test_parallel_fusion \
             tests.test_wall_snapping \
             -v
 

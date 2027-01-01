@@ -71,6 +71,9 @@ class PipelineSupervisor:
         annotations: list[dict[str, Any]] | None = None,
         max_retries: int = 2,
         skip_vision_if_labels_exist: bool = False,
+        enable_parallel_vlm: bool = True,
+        vlm_provider: str | None = None,
+        vlm_mock_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Enqueue an asynchronous floorplan->IFC4 multi-agent job and return immediately."""
         job = self.store.create_job(
@@ -86,6 +89,9 @@ class PipelineSupervisor:
             meters_per_pixel,
             annotations,
             skip_vision_if_labels_exist,
+            enable_parallel_vlm,
+            vlm_provider,
+            vlm_mock_payload,
         )
         return job
 
@@ -98,6 +104,9 @@ class PipelineSupervisor:
         annotations: list[dict[str, Any]] | None = None,
         max_retries: int = 2,
         skip_vision_if_labels_exist: bool = False,
+        enable_parallel_vlm: bool = True,
+        vlm_provider: str | None = None,
+        vlm_mock_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run the full multi-agent pipeline synchronously and return the final job record."""
         job = self.store.create_job(
@@ -112,6 +121,9 @@ class PipelineSupervisor:
             meters_per_pixel,
             annotations,
             skip_vision_if_labels_exist,
+            enable_parallel_vlm,
+            vlm_provider,
+            vlm_mock_payload,
         )
 
     def _transition(
@@ -134,11 +146,15 @@ class PipelineSupervisor:
         meters_per_pixel: float | None,
         annotations: list[dict[str, Any]] | None,
         skip_vision_if_labels_exist: bool,
+        enable_parallel_vlm: bool = True,
+        vlm_provider: str | None = None,
+        vlm_mock_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         timings: dict[str, int] = {
             "ingest_ms": 0,
             "vision_ms": 0,
+            "fusion_ms": 0,
             "semantic_ms": 0,
             "validation_ms": 0,
             "geometry_ms": 0,
@@ -165,16 +181,74 @@ class PipelineSupervisor:
                 stage_timings=timings,
             )
 
-            # 2. Vision Detection (or pre-labelled fast path)
+            # 2. Parallel Vision Detection (Branch A: YOLO) + Free AI VLM (Branch B: 17-class VLM)
             image_wh: list[int] | None = None
+            vlm_res: dict[str, Any] | None = None
+            fusion_summary: dict[str, Any] | None = None
             t_vis = time.perf_counter()
-            self._transition(job_id, "DETECTING", f"Running YOLO + tiled window detection for {basename}")
-            if not skip_vision_if_labels_exist:
-                vis_res = self.vision.detect(basename, attempt=0)
-                image_wh = vis_res.get("image_wh")
-                if vis_res.get("warning"):
-                    warnings.append(str(vis_res["warning"]))
+            self._transition(
+                job_id,
+                "DETECTING",
+                f"Running parallel YOLO + Free AI VLM analysis for {basename}",
+                {"parallel_vlm": enable_parallel_vlm},
+            )
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hci21-par") as par_pool:
+                fut_vis = (
+                    par_pool.submit(self.vision.detect, basename, attempt=0)
+                    if not skip_vision_if_labels_exist
+                    else None
+                )
+                fut_vlm = (
+                    par_pool.submit(
+                        self.semantic.analyze_vlm,
+                        basename,
+                        provider=vlm_provider,
+                        mock_payload=vlm_mock_payload,
+                    )
+                    if enable_parallel_vlm
+                    else None
+                )
+                if fut_vis is not None:
+                    vis_res = fut_vis.result()
+                    image_wh = vis_res.get("image_wh")
+                    if vis_res.get("warning"):
+                        warnings.append(str(vis_res["warning"]))
+                if fut_vlm is not None:
+                    try:
+                        vlm_res = fut_vlm.result()
+                    except Exception as exc:
+                        warnings.append(f"Parallel VLM check skipped: {exc}")
+                        vlm_res = None
             timings["vision_ms"] = _ms_since(t_vis)
+
+            # 2b. Consensus Fusion (merge YOLO geometry + Free VLM 17 classes/subtypes)
+            merged_annotations = list(annotations or [])
+            if vlm_res and vlm_res.get("ok") and (vlm_res.get("detections") or []):
+                t_fus = time.perf_counter()
+                fusion_summary = self.semantic.fuse_with_yolo(
+                    basename,
+                    vlm_result=vlm_res,
+                    overwrite_labels=True,
+                )
+                timings["fusion_ms"] = _ms_since(t_fus)
+                self.store.append_event(
+                    job_id,
+                    "fusion_complete",
+                    "DETECTING",
+                    f"Fused YOLO + {vlm_res.get('provider')} ({fusion_summary.get('total_fused')} items)",
+                    {
+                        "status_counts": fusion_summary.get("status_counts"),
+                        "class_counts": fusion_summary.get("class_counts"),
+                        "needs_review_count": fusion_summary.get("needs_review_count"),
+                    },
+                )
+                # Feed VLM-discovered room texts and scale clues into semantic calibration
+                for rt in vlm_res.get("room_texts") or []:
+                    if isinstance(rt, dict) and rt.get("text"):
+                        merged_annotations.append(rt)
+                for sc in vlm_res.get("scale_clues") or []:
+                    if isinstance(sc, dict) and sc.get("text"):
+                        merged_annotations.append(sc)
 
             # 3. Pre-IFC Label Gate (QA Critic Agent)
             t_val = time.perf_counter()
@@ -188,7 +262,7 @@ class PipelineSupervisor:
             sem_res = self.semantic.enrich_and_calibrate(
                 basename,
                 explicit_mpp=meters_per_pixel,
-                annotations=annotations,
+                annotations=merged_annotations or None,
                 image_wh=image_wh,
             )
             timings["semantic_ms"] = _ms_since(t_sem)

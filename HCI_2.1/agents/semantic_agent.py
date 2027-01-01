@@ -71,3 +71,43 @@ class SemanticScaleAgent:
             "rooms": rooms,
             "dimensions": dimensions,
         }
+
+    def analyze_vlm(
+        self,
+        basename: str,
+        *,
+        provider: str | None = None,
+        use_cache: bool = True,
+        mock_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.mcp.call_tool(
+            "analyze_floorplan_vlm",
+            {
+                "basename": basename,
+                "provider": provider,
+                "use_cache": use_cache,
+                "mock_payload": mock_payload,
+            },
+            auth=self.auth,
+        )
+
+    def fuse_with_yolo(
+        self,
+        basename: str,
+        *,
+        vlm_result: dict[str, Any] | None = None,
+        yolo_confidences: list[float] | None = None,
+        yolo_low_conf_threshold: float = 0.25,
+        overwrite_labels: bool = True,
+    ) -> dict[str, Any]:
+        return self.mcp.call_tool(
+            "fuse_yolo_and_vlm",
+            {
+                "basename": basename,
+                "vlm_result": vlm_result,
+                "yolo_confidences": yolo_confidences,
+                "yolo_low_conf_threshold": yolo_low_conf_threshold,
+                "overwrite_labels": overwrite_labels,
+            },
+            auth=self.auth,
+        )

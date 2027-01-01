@@ -2489,6 +2489,8 @@ def submit_v2_floorplan_job(
     meters_per_pixel: str | None = Form(None),
     annotations_json: str | None = Form(None),
     max_retries: int = Form(2),
+    enable_parallel_vlm: bool = Form(True),
+    vlm_provider: str | None = Form(None),
 ):
     """Submit an asynchronous multi-agent floorplan->IFC4 job (returns 202 Accepted)."""
     try:
@@ -2520,6 +2522,8 @@ def submit_v2_floorplan_job(
         meters_per_pixel=mpp_val,
         annotations=annotations,
         max_retries=max(0, min(int(max_retries), 5)),
+        enable_parallel_vlm=bool(enable_parallel_vlm),
+        vlm_provider=vlm_provider,
     )
     return JSONResponse(
         {
@@ -2627,4 +2631,71 @@ async def mcp_jsonrpc_gateway(server_name: str, request: Request):
 
     body = await request.json()
     return target.handle_jsonrpc(body, auth=auth_ctx)
+
+
+@app.get("/api/v2/taxonomy")
+def get_v2_taxonomy():
+    """Return canonical 17-class + 54-subtype IFC taxonomy and free VLM provider status."""
+    from logic.free_vlm_client import get_vlm_provider_status
+    from logic.taxonomy_catalog import get_taxonomy_catalog
+
+    return {
+        "ok": True,
+        "taxonomy": get_taxonomy_catalog(),
+        "vlm_providers": get_vlm_provider_status(),
+    }
+
+
+@app.get("/api/v2/fusion/{basename}")
+def get_v2_fusion_report(basename: str):
+    """Return saved YOLO + Free VLM fusion provenance & confidence badges for Correct Labels UI."""
+    if not _re.fullmatch(r"[A-Za-z0-9_\-]+", basename):
+        return JSONResponse({"ok": False, "error": "Invalid basename"}, status_code=400)
+    fp = DATASET_DIR / "metadata" / f"{basename}_fusion.json"
+    if not fp.is_file():
+        return {"ok": True, "exists": False, "basename": basename, "items": []}
+    return {"ok": True, "exists": True, **json.loads(fp.read_text(encoding="utf-8"))}
+
+
+@app.post("/api/v2/fusion/{basename}/run")
+def run_v2_parallel_fusion(basename: str, body: dict = None):
+    """
+    Run Free AI VLM (Gemini Free Tier -> local Ollama Qwen2.5-VL fallback) across all
+    17 IFC classes & 54 subtypes, fuse with current YOLO labels (auto-preferring VLM
+    when YOLO confidence < 0.25), persist fused labels/Psets, and refresh Correct Labels cache.
+    """
+    if not _re.fullmatch(r"[A-Za-z0-9_\-]+", basename):
+        return JSONResponse({"ok": False, "error": "Invalid basename"}, status_code=400)
+    payload = body or {}
+    provider = payload.get("provider")
+    yolo_low_conf = float(payload.get("yolo_low_conf_threshold", 0.25))
+    sup = _get_supervisor()
+    try:
+        res = sup.semantic.fuse_with_yolo(
+            basename,
+            yolo_low_conf_threshold=yolo_low_conf,
+            overwrite_labels=True,
+        ) if not provider else sup.semantic_mcp.call_tool(
+            "fuse_yolo_and_vlm",
+            {
+                "basename": basename,
+                "provider": provider,
+                "yolo_low_conf_threshold": yolo_low_conf,
+                "overwrite_labels": True,
+            },
+            auth=sup.semantic.auth,
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    # Invalidate in-memory Correct Labels cache so GET /api/image/{basename} reloads merged 17-class labels
+    if res.get("ok"):
+        _analysis.pop(basename, None)
+        _ifc_props.pop(basename, None)
+        _push(
+            f"🤖 Parallel AI Fusion ({res.get('vlm_provider')}): {basename} -> "
+            f"{res.get('total_fused')} items ({res.get('status_counts')})",
+            status="Fusion complete",
+        )
+    return res
 

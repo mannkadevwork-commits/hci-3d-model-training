@@ -872,8 +872,21 @@ main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
             </span>
             <span id="drawStatus" style="font-size:11px;color:var(--text-dim)">Select class and click Draw Region</span>
             <div style="flex:1"></div>
+            <select id="parallelVlmProvider" title="Free AI VLM provider for parallel 17-class check"
+              style="font-size:11px;padding:2px 6px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px">
+              <option value="auto">AI: Auto (Gemini -> Ollama)</option>
+              <option value="gemini_free">AI: Gemini Free Tier</option>
+              <option value="local_ollama">AI: Local Ollama (Qwen2.5-VL)</option>
+            </select>
+            <button type="button" class="btn-primary" id="btnParallelAiFuse"
+              style="font-size:11px;padding:3px 9px"
+              onclick="runParallelAiFusion()"
+              title="Run parallel Free AI check across all 17 IFC classes & 54 subtypes and merge with YOLO labels">
+              🤖 Parallel AI Check (17 IFC)
+            </button>
             <button class="btn-danger" style="font-size:11px;padding:3px 8px" onclick="cancelDraw()" id="btnCancelDraw" style="display:none">✕ Cancel</button>
           </div>
+          <div id="fusionStatusBanner" style="display:none;margin-bottom:6px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--surface2);font-size:12px;line-height:1.5"></div>
 
           <!-- Wall Annotation Standard (Phase 1 — guidance only; no draw/edit/API changes) -->
           <div id="correctWallAnnotationStandard" class="wall-std-panel" role="region" aria-labelledby="wallStdHeading">
@@ -1921,6 +1934,7 @@ async function loadCorrectImage() {
     _renderCorrectImage();
     renderLabelList(basename, data.labels || {});
     document.getElementById('correctSummary').textContent = `${data.n_labels || 0} labels`;
+    loadFusionStatusBanner(basename);
     // OCR summary
     const ta = data.text_analysis || {};
     const bar = document.getElementById('ocrSummaryBar');
@@ -5204,6 +5218,68 @@ refreshStatus().then(() => {
   }, 1000);
 });
 refreshModelVersions();
+async function loadFusionStatusBanner(basename) {
+  const el = document.getElementById('fusionStatusBanner');
+  if (!el || !basename) return;
+  try {
+    const res = await fetch(API + '/api/v2/fusion/' + encodeURIComponent(basename));
+    const d = await res.json();
+    if (!d.exists) {
+      el.style.display = 'none';
+      return;
+    }
+    const sc = d.status_counts || {};
+    const green = sc.verified_consensus || 0;
+    const amber = (sc.vlm_recovered || 0) + (sc.vlm_override || 0);
+    const red = sc.conflict_review || 0;
+    const overrides = sc.vlm_override || 0;
+    el.innerHTML =
+      `<strong>🤖 Parallel AI Fusion (${d.vlm_provider || 'vlm'}):</strong> ` +
+      `<span style="color:#4ade80;font-weight:600">🟢 ${green} Consensus</span> · ` +
+      `<span style="color:#fbbf24;font-weight:600">🟠 ${amber} VLM Recovered/Override (${overrides} low-conf overrides)</span> · ` +
+      `<span style="color:#f87171;font-weight:600">🔴 ${red} Conflicts</span> ` +
+      `<span style="color:var(--text-dim)">(${d.total_fused || 0} total · ${d.needs_review_count || 0} to review)</span>`;
+    el.style.display = 'block';
+  } catch (e) {
+    el.style.display = 'none';
+  }
+}
+
+async function runParallelAiFusion() {
+  if (!_correctBasename) {
+    alert('Select an image in Correct Labels first.');
+    return;
+  }
+  const btn = document.getElementById('btnParallelAiFuse');
+  const sel = document.getElementById('parallelVlmProvider');
+  const provider = sel ? sel.value : 'auto';
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Running AI...'; }
+  try {
+    const res = await fetch(API + '/api/v2/fusion/' + encodeURIComponent(_correctBasename) + '/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ provider, yolo_low_conf_threshold: 0.25 }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      const msg = data.note || data.error || 'No VLM provider configured (set GEMINI_API_KEY or start Ollama).';
+      const el = document.getElementById('fusionStatusBanner');
+      if (el) {
+        el.innerHTML = `<span style="color:#fbbf24">⚠️ ${msg}</span>`;
+        el.style.display = 'block';
+      }
+      return;
+    }
+    await selectCorrectImage(_correctBasename);
+    await loadFusionStatusBanner(_correctBasename);
+  } catch (err) {
+    alert('Parallel AI check failed: ' + err);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🤖 Parallel AI Check (17 IFC)'; }
+  }
+}
+
+// OCR summary helpers
 </script>
 </body>
 </html>
