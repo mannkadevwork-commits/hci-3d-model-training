@@ -681,6 +681,14 @@ main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
                 <span id="selCount" style="font-size:12px;color:var(--accent);font-weight:600"></span>
                 <button class="btn-secondary" style="font-size:11px;padding:3px 8px" onclick="selectAllRaw()">Select All</button>
                 <button class="btn-secondary" style="font-size:11px;padding:3px 8px" onclick="deselectAllRaw()">Deselect All</button>
+                <select id="rawTrainPipelineMode"
+                  title="Auto-labelling pipeline for Train Selected"
+                  style="font-size:11px;padding:2px 6px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px">
+                  <option value="parallel:auto">🤖 Parallel AI: Auto (Gemini -> Ollama)</option>
+                  <option value="parallel:gemini_free">🤖 Parallel AI: Gemini 3.5 Flash Lite</option>
+                  <option value="parallel:local_ollama">🤖 Parallel AI: Local Ollama (Qwen2.5-VL 3B)</option>
+                  <option value="local:">⚡ Local YOLO Only (3 classes)</option>
+                </select>
                 <button class="btn-success"   style="font-size:11px;padding:3px 10px;font-weight:600" id="btnTrainSelected" onclick="trainSelected()" disabled>▶ Train Selected</button>
               </span>
               <button class="btn-secondary" onclick="prevImage()">◀</button>
@@ -1613,39 +1621,51 @@ async function trainSelected() {
     appendLog('Auto Label model: ' + (st.hci21_model || st.best_model || '(missing)') +
               ' [' + (st.hci21_model_source || '') + ']');
   }
+  const modeSel = document.getElementById('rawTrainPipelineMode');
+  const rawMode = modeSel ? modeSel.value : 'parallel:auto';
+  const [metaChoice, vlmProv] = rawMode.split(':');
+  appendLog(`Pipeline: ${metaChoice === 'parallel' ? 'Parallel Dual (Local YOLO + Free AI VLM: ' + (vlmProv || 'auto') + ', 17 IFC classes)' : 'Local YOLO Only (3 classes)'}`);
   appendLog('='.repeat(50));
 
-  // Step 1: auto-label selected files only
+  // Step 1: auto-label selected files using BOTH pipelines in parallel (YOLO + Free AI VLM)
   try {
+    const alPayload = { files, metadata_choice: metaChoice || 'parallel' };
+    if (vlmProv) alPayload.vlm_provider = vlmProv;
     const res = await fetch(API + '/api/autolabel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ files })
+      body: JSON.stringify(alPayload)
     });
     if (!res.ok) { appendLog('ERROR starting auto-label'); btn.disabled = false; return; }
-    appendLog('Auto-labelling started...');
+    appendLog('Parallel auto-labelling started...');
   } catch(e) { appendLog('ERROR: ' + e.message); btn.disabled = false; return; }
 
-  // Step 2: wait for labelling to finish, then auto-start training
+  // Step 2: wait for labelling + 17-class fusion to finish, then run incremental QA-gated training
   const iv = setInterval(async () => {
     const s = await fetchStatus();
     if (!s) return;
     if (s.status && (s.status.includes('Labelled') || s.status.includes('Done'))) {
       clearInterval(iv);
       labelledImages = s.labelled_images || labelledImages;
-      appendLog('\n✅ Labelling complete — starting training...');
-      // Start training
+      appendLog('\n✅ Parallel labelling & fusion complete — starting incremental QA-gated training...');
       const body = {
-        epochs: parseInt(document.getElementById('epochs').value) || 1,
-        batch:  parseInt(document.getElementById('batch').value)  || 4,
-        imgsz:  parseInt(document.getElementById('imgsz').value)  || 640,
+        epochs:      parseInt(document.getElementById('epochs').value) || 5,
+        batch:       parseInt(document.getElementById('batch').value)  || 2,
+        imgsz:       parseInt(document.getElementById('imgsz').value)  || 640,
+        mode:        'incremental',
+        train_scope: 'all',
+        qa_gate:     true,
       };
       try {
-        await fetch(API + '/api/train', {
+        const trRes = await fetch(API + '/api/train_from_corrections', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
+        if (!trRes.ok) {
+          const err = await trRes.json().catch(() => ({}));
+          appendLog('⚠️ Training skipped: ' + (err.error || trRes.status));
+        }
       } catch(e) { appendLog('ERROR starting training: ' + e.message); }
       pollForTraining();
       // Switch to labelled view

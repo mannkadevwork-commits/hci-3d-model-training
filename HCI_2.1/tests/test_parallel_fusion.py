@@ -230,6 +230,21 @@ class TestParallelFreeAiFusion(unittest.TestCase):
         fres = sem_mcp.read_resource("hci://fusion/plan_par")
         self.assertIn("Kitchen Sink", fres["text"])
 
+    def test_zero_wall_yolo_still_recovers_full_walls_and_rooms_from_vlm(self):
+        """Regression guard: even when YOLO produces 0 Walls (like train-9), fusion recovers VLM Walls."""
+        fused = fuse_detections(
+            yolo_detections=[],
+            vlm_detections=[
+                {"class_id": 3, "class_name": "Wall", "subtype": "Exterior", "bbox_norm_1000": [100, 100, 125, 900], "confidence": 0.91},
+                {"class_id": 3, "class_name": "Wall", "subtype": "Interior", "bbox_norm_1000": [100, 500, 900, 520], "confidence": 0.89},
+                {"class_id": 0, "class_name": "Room", "subtype": "Living Room", "bbox_norm_1000": [130, 130, 880, 495], "confidence": 0.93},
+            ],
+        )
+        self.assertEqual(fused["class_counts"].get("Wall"), 2)
+        self.assertEqual(fused["class_counts"].get("Room"), 1)
+        self.assertEqual(fused["status_counts"]["vlm_recovered"], 3)
+        self.assertEqual(len(fused["yolo_lines"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

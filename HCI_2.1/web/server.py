@@ -278,15 +278,20 @@ async def upload_images(files: list[UploadFile] = File(...)):
 def autolabel(background_tasks: BackgroundTasks, body: dict = None):
     selected         = (body or {}).get("files", [])
     metadata_choice  = (body or {}).get("metadata_choice", "local")
-    background_tasks.add_task(_autolabel_worker, selected, metadata_choice)
-    return {"ok": True}
+    vlm_provider     = (body or {}).get("vlm_provider")
+    _push(f"Queued auto-label ({metadata_choice})...", pct=0, status="Starting auto-label...")
+    background_tasks.add_task(_autolabel_worker, selected, metadata_choice, vlm_provider)
+    return {"ok": True, "metadata_choice": metadata_choice, "vlm_provider": vlm_provider}
 
-def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local"):
+def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local", vlm_provider: str | None = None):
     """
     metadata_choice:
-      'use'    — load existing JSON, skip re-analysis
-      'local'  — run local OCR/heuristic analysis (default)
-      'gemini' — placeholder: run local analysis (Gemini requires API key)
+      'use'      — load existing JSON, skip re-analysis
+      'local'    — run local YOLO + Window tiles only (default for legacy v1 API)
+      'parallel' — run local YOLO + Window tiles AND Free AI VLM (Gemini -> Ollama)
+                   in parallel, then fuse all 17 IFC classes + 54 subtypes
+      'gemini'   — alias for 'parallel' (defaults provider to gemini_free if unset)
+      'auto'     — alias for 'parallel' (auto: Gemini -> Ollama fallback)
     """
     raw_dir = DATASET_DIR / "images_raw"
     if not raw_dir.is_dir():
@@ -332,74 +337,181 @@ def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local
     _push(f"HCI_2.1 Auto Label model: {hci21_path} ({hci21_src})")
     detector = FloorPlanDetector(debug_mode=False, output_dir=".",
                                   remove_captions=True, detection_mode="heuristic_only")
+    use_parallel_vlm = str(metadata_choice or "local").strip().lower() in ("parallel", "gemini", "auto")
+    effective_vlm_provider = vlm_provider or ("gemini_free" if str(metadata_choice).strip().lower() == "gemini" else "auto")
+    if use_parallel_vlm:
+        _push(f"🤖 Parallel Dual-Pipeline ENABLED: Local YOLO + Free AI VLM (provider={effective_vlm_provider}, all 17 IFC classes)")
+
     success = 0
     for i, img_path in enumerate(files):
         basename = img_path.stem
         pct = (i + 1) / len(files) * 100
         _push(f"Labelling {i+1}/{len(files)}: {basename}", pct=pct, status=f"Labelling {i+1}/{len(files)}")
         try:
-            label_lines, img, labelled = generate_labels(str(img_path), detector)
-            # ------------------------------------------------------------
-            # WINDOW-ONLY INFERENCE
-            # ------------------------------------------------------------
-            try:
-                window_contours, _, _ = run_window_inference(
-                    img,
-                    model_path=hci21_path,
-                )
-                labelled["Window"] = window_contours
-                _push(f"  Window pipeline: {len(window_contours)} detections")
-                
-            except Exception as e:
-                _push(
-                    f"   Window pipeline failed: {e}"
-                )
-            
+            vlm_res = None
+            if use_parallel_vlm:
+                from concurrent.futures import ThreadPoolExecutor
+                from logic.free_vlm_client import analyze_floorplan_with_free_vlm
+
+                def _branch_a():
+                    ll, im, lab = generate_labels(str(img_path), detector)
+                    if im is not None:
+                        try:
+                            wc, _, _ = run_window_inference(im, model_path=hci21_path)
+                            lab["Window"] = wc
+                            _push(f"  [Branch A: Local YOLO] Window pipeline: {len(wc)} detections")
+                        except Exception as we:
+                            _push(f"  [Branch A: Local YOLO] Window pipeline failed: {we}")
+                    return ll, im, lab
+
+                def _branch_b():
+                    return analyze_floorplan_with_free_vlm(
+                        img_path,
+                        dataset_dir=DATASET_DIR,
+                        provider=effective_vlm_provider,
+                        use_cache=True,
+                    )
+
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hci21-al-par") as pool:
+                    fut_a = pool.submit(_branch_a)
+                    fut_b = pool.submit(_branch_b)
+                    label_lines, img, labelled = fut_a.result()
+                    try:
+                        vlm_res = fut_b.result()
+                    except Exception as ve:
+                        _push(f"  [Branch B: Free AI VLM] failed: {ve}")
+                        vlm_res = None
+            else:
+                label_lines, img, labelled = generate_labels(str(img_path), detector)
+                # ------------------------------------------------------------
+                # WINDOW-ONLY INFERENCE
+                # ------------------------------------------------------------
+                try:
+                    window_contours, _, _ = run_window_inference(
+                        img,
+                        model_path=hci21_path,
+                    )
+                    labelled["Window"] = window_contours
+                    _push(f"  Window pipeline: {len(window_contours)} detections")
+                except Exception as e:
+                    _push(f"   Window pipeline failed: {e}")
+
             if img is None:
-                _push(f"  SKIP: {basename} (image unreadable)"); 
-                continue
-            
-             # CHECK ALL DETECTIONS
-    
-            has_any_labels = any(
-                isinstance(v, list) and len(v) > 0
-                for k, v in labelled.items()
-                if not k.startswith("_")
-            )
-            if not has_any_labels:
-                reason = (labelled or {}).get("_skip_reason","no labels")
-                _push(
-                    f"  SKIP: {basename} ({reason})"
-                )
+                _push(f"  SKIP: {basename} (image unreadable)")
                 continue
 
-            # ── Enhanced analyzer: OCR seeds + watershed room splitting ──
-            enhanced = analyse_floor_plan(img, labelled)
-            # Merge enhanced results back into labelled
-            for key in ["rooms", "stairs", "flow_terminals", "furniture"]:
-                if enhanced.get(key) and len(enhanced[key]) > len(labelled.get(key, [])):
-                    labelled[key] = enhanced[key]
-                    _push(f"  Enhanced {key}: {len(enhanced[key])}")
-            # Room names from OCR
-            room_names = enhanced.get("_room_names", {})
-            ocr_seeds  = enhanced.get("_ocr_seeds", [])
-            was_corrected = enhanced.get("_analyzer_used", False)
-
-            # Rebuild label lines from enriched labelled dict
+            # Rebuild initial YOLO label lines from Branch A
             from auto_label import contour_to_yolo_seg
             img_h2, img_w2 = img.shape[:2]
-            label_lines = []
+            yolo_lines_a = []
             for cls_name, contours in labelled.items():
                 if cls_name.startswith("_") or not isinstance(contours, list):
                     continue
                 cid = CLASS_IDS.get(cls_name)
-                if cid is None: continue
+                if cid is None:
+                    continue
                 for cnt in contours:
                     line = contour_to_yolo_seg(cnt, img_w2, img_h2, cid)
-                    if line: label_lines.append(line)
+                    if line:
+                        yolo_lines_a.append(line)
+
+            # ── Parallel Consensus & 17-Class Ensemble Fusion ───────────
+            fusion_result = None
+            if use_parallel_vlm and vlm_res and vlm_res.get("ok") and (vlm_res.get("detections") or []):
+                from logic.ensemble_fusion import (
+                    fuse_detections,
+                    parse_yolo_seg_lines,
+                    persist_fused_outputs,
+                )
+                from logic.floor_plan_analyzer import estimate_scale_from_dimensions
+                from logic.room_text_mapper import map_text_annotations
+                from logic.scale_calibration import save_scale
+
+                _push(
+                    f"  [Branch B: Free AI VLM] {vlm_res.get('provider')}/{vlm_res.get('model')} "
+                    f"found {vlm_res.get('detection_count', 0)} elements "
+                    f"(cache_hit={vlm_res.get('cache_hit', False)})"
+                )
+                yolo_dets = parse_yolo_seg_lines(yolo_lines_a)
+                fusion_result = fuse_detections(
+                    yolo_dets,
+                    vlm_res.get("detections") or [],
+                    img_path=img_path,
+                    yolo_low_conf_threshold=0.25,
+                    auto_prefer_vlm_on_low_yolo_conf=True,
+                )
+                persist_fused_outputs(
+                    DATASET_DIR,
+                    basename,
+                    fusion_result,
+                    vlm_meta=vlm_res,
+                    overwrite_labels=False,  # written cleanly below
+                )
+                label_lines = list(fusion_result.get("yolo_lines") or [])
+                # Rebuild OpenCV contours across ALL 17 fused classes for marked preview
+                fused_labelled: dict = {}
+                for item in fusion_result.get("items") or []:
+                    cname = item["class_name"]
+                    pts_px = [[int(round(px * img_w2)), int(round(py * img_h2))] for px, py in item["polygon_norm"]]
+                    if len(pts_px) >= 3:
+                        cnt = np.array(pts_px, dtype=np.int32).reshape(-1, 1, 2)
+                        fused_labelled.setdefault(cname, []).append(cnt)
+                labelled = fused_labelled
+                sc = fusion_result.get("status_counts") or {}
+                _push(
+                    f"  🤖 Fused 17-class output: total={fusion_result['total_fused']} | "
+                    f"Consensus={sc.get('verified_consensus', 0)} | "
+                    f"VLM Recovered={sc.get('vlm_recovered', 0)} | "
+                    f"VLM Override={sc.get('vlm_override', 0)} | "
+                    f"Conflicts={sc.get('conflict_review', 0)} | "
+                    f"Classes={fusion_result.get('class_counts')}"
+                )
+                # Auto-calibrate scale if VLM extracted architectural dimension clues
+                if vlm_res.get("scale_clues"):
+                    try:
+                        mapped_dims = map_text_annotations(vlm_res["scale_clues"])
+                        dim_est = estimate_scale_from_dimensions(mapped_dims["dimensions"])
+                        if dim_est:
+                            save_scale(
+                                DATASET_DIR,
+                                basename,
+                                [0.0, 0.0],
+                                [1.0 / dim_est["meters_per_pixel"], 0.0],
+                                1.0,
+                                image_wh=[img_w2, img_h2],
+                                source=dim_est["source"],
+                            )
+                            _push(f"  📐 Auto-calibrated scale from VLM dimensions: mpp={dim_est['meters_per_pixel']}")
+                    except Exception:
+                        pass
+            else:
+                if use_parallel_vlm and vlm_res and not vlm_res.get("ok"):
+                    _push(f"  ⚠️ [Branch B: Free AI VLM] skipped: {vlm_res.get('note') or vlm_res.get('errors')}")
+                has_any_labels = any(
+                    isinstance(v, list) and len(v) > 0
+                    for k, v in labelled.items()
+                    if not k.startswith("_")
+                )
+                if not has_any_labels:
+                    reason = (labelled or {}).get("_skip_reason", "no labels")
+                    _push(f"  SKIP: {basename} ({reason})")
+                    continue
+
+                # ── Enhanced analyzer: OCR seeds + watershed room splitting ──
+                enhanced = analyse_floor_plan(img, labelled)
+                for key in ["rooms", "stairs", "flow_terminals", "furniture"]:
+                    if enhanced.get(key) and len(enhanced[key]) > len(labelled.get(key, [])):
+                        labelled[key] = enhanced[key]
+                        _push(f"  Enhanced {key}: {len(enhanced[key])}")
+                label_lines = yolo_lines_a
+
+            room_names = {}
+            ocr_seeds = []
+            was_corrected = bool(fusion_result)
 
             if not label_lines:
-                _push(f"  SKIP (no labels after enhance): {basename}"); continue
+                _push(f"  SKIP (no labels after enhance): {basename}")
+                continue
 
             ext = img_path.suffix.lower()
             if ext == ".svg":
@@ -461,12 +573,16 @@ def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local
 
             # Save metadata JSON for this image
             try:
-                room_names_meta = enhanced.get("_room_names", {})
-                ocr_seeds_meta  = enhanced.get("_ocr_seeds", [])
+                room_names_meta = (vlm_res or {}).get("room_texts") if fusion_result else room_names
+                ocr_seeds_meta  = (vlm_res or {}).get("scale_clues") if fusion_result else ocr_seeds
                 meta = build_metadata_from_ocr(
-                    str(img_path), img, ocr_seeds_meta, room_names_meta,
+                    str(img_path), img, ocr_seeds_meta,
+                    {f"Room_{idx}": r for idx, r in enumerate(room_names_meta or [], 1)} if isinstance(room_names_meta, list) else (room_names_meta or {}),
                     label_lines, labelled, img.shape[0], img.shape[1]
                 )
+                if fusion_result and vlm_res:
+                    meta["source"] = f"parallel_fusion:{vlm_res.get('provider')}"
+                    meta["fusion_status_counts"] = fusion_result.get("status_counts")
                 save_metadata(str(img_path), DATASET_DIR, meta)
                 _push(f"  📄 Metadata saved: {basename}.json")
             except Exception as me:
@@ -1791,6 +1907,7 @@ def train_from_corrections(body: dict, background_tasks: BackgroundTasks):
     base_model  = body.get("base_model", "")
     train_scope = body.get("train_scope", "all")   # 'corrected' | 'all'
     train_files = body.get("train_files", [])       # explicit list of basenames
+    qa_gate     = bool(body.get("qa_gate", False))
 
     lbl_dir = DATASET_DIR / "labels" / "train"
     if not lbl_dir.exists() or not list(lbl_dir.glob("*.txt")):
@@ -1824,9 +1941,10 @@ def train_from_corrections(body: dict, background_tasks: BackgroundTasks):
                 status_code=400,
             )
 
-    background_tasks.add_task(_finetune_worker, epochs, batch, imgsz, base, selected)
+    background_tasks.add_task(_finetune_worker, epochs, batch, imgsz, base, selected, qa_gate)
     return {"ok": True, "base_model": base, "mode": mode,
-            "train_scope": train_scope, "n_files": len(selected) if selected else "all"}
+            "train_scope": train_scope, "qa_gate": qa_gate,
+            "n_files": len(selected) if selected else "all"}
 
 
 @app.post("/api/merge_models")
@@ -1908,7 +2026,7 @@ def _resolve_finetune_image(stem: str, img_dir: Path, raw_dir: Path) -> Path | N
 
 
 def _finetune_worker(epochs: int, batch: int, imgsz: int, base_model: str,
-                     train_files: list = None):
+                     train_files: list = None, qa_gate: bool = False):
     """train_files: list of basenames to train on. Empty/None = all files."""
     global _training_active
     _training_active = True
@@ -2056,22 +2174,66 @@ def _finetune_worker(epochs: int, batch: int, imgsz: int, base_model: str,
             cands = glob.glob(os.path.join(project_dir, "**", "best.pt"), recursive=True)
         if cands:
             best_new = max(cands, key=os.path.getmtime)
-            # Phase 0: never write best_gdrive.pt — promote to best_hci21.pt only
-            promo = _promote_hci21_checkpoint(best_new, source="train_from_corrections")
+            # Optional QA gate (enabled by Train Selected): block promotion if trained labels had 0 Walls
+            wall_label_count = 0
+            for lf in use_files:
+                try:
+                    wall_label_count += sum(
+                        1 for ln in lf.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip().startswith(f"{CLASS_IDS['Wall']} ")
+                    )
+                except Exception:
+                    pass
+
             _register_model(
                 path=best_new, epochs=epochs, source="corrections",
                 n_images=n_images,
                 mAP50=metrics_final.get("mAP50", "—"),
                 mAP50_95=metrics_final.get("mAP50_95", "—"),
             )
-            _push(
-                f"\n✅ Fine-tune complete! HCI_2.1 model: {promo['active']}",
-                pct=100,
-                status="Fine-tune complete!",
-            )
-            _push(f"   🛡️ Production protected: {PRODUCTION_MODEL_PATH} untouched")
-            _push(f"   mAP50: {metrics_final.get('mAP50','—')}  "
-                  f"mAP50-95: {metrics_final.get('mAP50_95','—')}")
+
+            if qa_gate and wall_label_count < 1:
+                _push(
+                    f"\n🛡️ QA Gate HELD promotion: 0 Wall (class {CLASS_IDS['Wall']}) labels in training set.",
+                    pct=100,
+                    status="Fine-tune complete (QA held promotion)",
+                )
+                _push(f"   Candidate saved at: {best_new} | best_hci21.pt untouched")
+            else:
+                # Phase 0: never write best_gdrive.pt — promote to best_hci21.pt only
+                if qa_gate:
+                    store = _get_job_store()
+                    qa_rep = store.save_qa_report(
+                        passed=True,
+                        score=float(metrics_final.get("mAP50") or 0.5),
+                        report={
+                            "wall_label_count": wall_label_count,
+                            "n_images": n_images,
+                            "mAP50": metrics_final.get("mAP50"),
+                            "mAP50_95": metrics_final.get("mAP50_95"),
+                        },
+                        report_kind="finetune_qa_gate",
+                        checkpoint_path=best_new,
+                    )
+                    promo = _registry_promote_hci21_checkpoint(
+                        best_new,
+                        source="train_selected_parallel",
+                        active_model_path=HCI21_ACTIVE_MODEL_PATH,
+                        production_model_path=PRODUCTION_MODEL_PATH,
+                        require_qa_gate=True,
+                        qa_report_id=qa_rep["report_id"],
+                        job_store=store,
+                    )
+                else:
+                    promo = _promote_hci21_checkpoint(best_new, source="train_from_corrections")
+                _push(
+                    f"\n✅ Fine-tune complete! HCI_2.1 model: {promo['active']}",
+                    pct=100,
+                    status="Fine-tune complete!",
+                )
+                _push(f"   🛡️ Production protected: {PRODUCTION_MODEL_PATH} untouched")
+                _push(f"   Wall labels trained: {wall_label_count} | mAP50: {metrics_final.get('mAP50','—')}  "
+                      f"mAP50-95: {metrics_final.get('mAP50_95','—')}")
         else:
             _push("⚠️ No best.pt produced", status="Done (no model)")
     except Exception as e:
