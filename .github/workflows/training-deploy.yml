@@ -45,6 +45,18 @@ jobs:
           python -m compileall -q "$APP"
           bash -n ops/hci-training-deploy.sh
 
+      - name: Run Multi-Agent MCP, QA, MLOps safety, and snapping unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd HCI_2.1
+          HCI21_ALLOW_ANY_PYTHON=1 python -m unittest \
+            tests.test_mcp_contracts \
+            tests.test_qa_repair_loop \
+            tests.test_mlops_safety_guard \
+            tests.test_wall_snapping \
+            -v
+
       - name: Build source-only deployment archive
         shell: bash
         run: |
