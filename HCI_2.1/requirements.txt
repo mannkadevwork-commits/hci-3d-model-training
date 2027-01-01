@@ -21,6 +21,9 @@ typing-extensions>=4.8
 # IFC export
 ifcopenshell>=0.8,<1.0
 
+# Multi-Agent MCP servers (stdio + Streamable HTTP)
+mcp>=1.6,<2.0
+
 # Optional UI features: Google Drive folder download and SVG thumbnails
 # cairo system libraries may be required by cairosvg on Linux.
 gdown>=5.0

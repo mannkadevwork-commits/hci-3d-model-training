@@ -80,6 +80,16 @@ _training_active      = False
 
 # ── Corrected-files tracker (for Update Model panel) ─────────────────────────
 _corrected_basenames: set = set()   # basenames that have been corrected this session
+from logic.job_store import JobStore
+from logic.model_registry import (
+    is_production_model_path as _registry_is_production_model_path,
+    promote_hci21_checkpoint as _registry_promote_hci21_checkpoint,
+)
+from logic.training_service import resolve_finetune_image as _service_resolve_finetune_image
+
+
+def _get_job_store() -> JobStore:
+    return JobStore.for_dataset(DATASET_DIR)
 
 
 def _mark_corrected(basename: str) -> None:
@@ -87,9 +97,14 @@ def _mark_corrected(basename: str) -> None:
 
     Call only after a human correction has successfully persisted (e.g. after
     _rebuild_labels / explicit label write). Duplicate adds are harmless (set).
+    Also persists into durable SQLite correction_ledger for the MLOps Agent.
     """
     if basename:
         _corrected_basenames.add(basename)
+        try:
+            _get_job_store().record_correction(basename, operator="studio_ui", action="edit")
+        except Exception:
+            pass
 
 
 def _push(msg: str, pct: float = None, status: str = None, metrics: dict = None):
@@ -132,12 +147,7 @@ HCI21_ACTIVE_MODEL_PATH = PROJECT_ROOT / "best_hci21.pt"
 
 def _is_production_model_path(path: str | Path) -> bool:
     """True if path resolves to the shared production best_gdrive.pt."""
-    try:
-        return Path(path).resolve() == PRODUCTION_MODEL_PATH.resolve()
-    except Exception:
-        return os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(
-            os.path.abspath(str(PRODUCTION_MODEL_PATH))
-        )
+    return _registry_is_production_model_path(path, production_model_path=PRODUCTION_MODEL_PATH)
 
 
 def _promote_hci21_checkpoint(src: str | Path, *, source: str = "") -> dict:
@@ -145,31 +155,14 @@ def _promote_hci21_checkpoint(src: str | Path, *, source: str = "") -> dict:
     Promote a checkpoint for HCI_2.1 only.
     Writes best_hci21.pt. Never writes best_gdrive.pt (production).
     """
-    src_path = Path(src)
-    if not src_path.is_file():
-        raise FileNotFoundError(f"checkpoint not found: {src_path}")
-    dest = HCI21_ACTIVE_MODEL_PATH
-    if _is_production_model_path(dest):
-        raise RuntimeError("Refusing to promote: HCI21 destination resolves to best_gdrive.pt")
-    shutil.copy2(str(src_path), str(dest))
-    if not dest.is_file():
-        raise FileNotFoundError(f"promotion failed: destination missing after copy: {dest}")
-    # M9b: drop stale in-memory weights so Auto Label reloads promoted file
-    from logic.yolo_inference import invalidate_model_cache
-    invalidate_model_cache()
-    note = (
-        f"HCI_2.1 promoted → {dest.name}"
-        + (f" (from {source})" if source else "")
-        + f" | production protected: {PRODUCTION_MODEL_PATH.name} untouched"
+    return _registry_promote_hci21_checkpoint(
+        src,
+        source=source,
+        active_model_path=HCI21_ACTIVE_MODEL_PATH,
+        production_model_path=PRODUCTION_MODEL_PATH,
+        require_qa_gate=False,
+        job_store=None,
     )
-    return {
-        "ok": True,
-        "active": str(dest),
-        "source": str(src_path),
-        "production_protected": True,
-        "production_model": str(PRODUCTION_MODEL_PATH),
-        "note": note,
-    }
 
 
 def _find_best_model() -> str:
@@ -1911,15 +1904,7 @@ def _merge_worker(model_a: str, model_b: str, alpha: float, name: str):
 
 def _resolve_finetune_image(stem: str, img_dir: Path, raw_dir: Path) -> Path | None:
     """M9b: locate image for a label stem under images/train, else images_raw."""
-    for ext in IMG_EXTS:
-        cand = img_dir / (stem + ext)
-        if cand.is_file():
-            return cand
-    for ext in IMG_EXTS:
-        cand = raw_dir / (stem + ext)
-        if cand.is_file():
-            return cand
-    return None
+    return _service_resolve_finetune_image(stem, img_dir, raw_dir)
 
 
 def _finetune_worker(epochs: int, batch: int, imgsz: int, base_model: str,
@@ -2469,4 +2454,177 @@ def process_floorplan_endpoint(
             exc=exc,
         )
         return JSONResponse(body, status_code=500)
+
+
+# ── Phase 7: Multi-Agent Async Job API & Domain MCP JSON-RPC Gateway ─────────
+# Additive v2 routes preserving 100% compatibility with existing Studio & v1 APIs.
+from agents.supervisor import PipelineSupervisor
+from mcp_servers.common import AuthError, resolve_auth_context_from_token
+
+_supervisor_lock = threading.Lock()
+_supervisor_instance: PipelineSupervisor | None = None
+_supervisor_dataset: Path | None = None
+
+
+def _get_supervisor() -> PipelineSupervisor:
+    global _supervisor_instance, _supervisor_dataset
+    with _supervisor_lock:
+        if _supervisor_instance is None or _supervisor_dataset != DATASET_DIR:
+            _supervisor_instance = PipelineSupervisor(DATASET_DIR)
+            _supervisor_dataset = DATASET_DIR
+        return _supervisor_instance
+
+
+def _extract_bearer_token(request: Request) -> str | None:
+    auth_hdr = request.headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    return request.headers.get("x-api-key")
+
+
+@app.post("/api/v2/jobs")
+def submit_v2_floorplan_job(
+    request: Request,
+    file: UploadFile = File(...),
+    meters_per_pixel: str | None = Form(None),
+    annotations_json: str | None = Form(None),
+    max_retries: int = Form(2),
+):
+    """Submit an asynchronous multi-agent floorplan->IFC4 job (returns 202 Accepted)."""
+    try:
+        ctx = resolve_auth_context_from_token(_extract_bearer_token(request))
+        if not ctx.has_scope("vision:write"):
+            raise AuthError("Missing required scope: vision:write")
+    except AuthError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "error_code": exc.code}, status_code=403)
+
+    data = file.file.read()
+    mpp_val = None
+    if meters_per_pixel is not None and str(meters_per_pixel).strip() != "":
+        try:
+            mpp_val = float(meters_per_pixel)
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid meters_per_pixel"}, status_code=400)
+
+    annotations = None
+    if annotations_json:
+        try:
+            annotations = json.loads(annotations_json)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"Invalid annotations_json: {exc}"}, status_code=400)
+
+    sup = _get_supervisor()
+    job = sup.submit_job(
+        filename=file.filename or "floorplan.png",
+        image_bytes=data,
+        meters_per_pixel=mpp_val,
+        annotations=annotations,
+        max_retries=max(0, min(int(max_retries), 5)),
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "job_id": job["job_id"],
+            "request_id": job["request_id"],
+            "state": job["state"],
+            "status_url": f"/api/v2/jobs/{job['job_id']}",
+            "events_url": f"/api/v2/jobs/{job['job_id']}/events",
+        },
+        status_code=202,
+    )
+
+
+@app.get("/api/v2/jobs")
+def list_v2_jobs(state: str | None = None, limit: int = 50):
+    sup = _get_supervisor()
+    return {"ok": True, "jobs": sup.store.list_jobs(state=state, limit=limit)}
+
+
+@app.get("/api/v2/jobs/{job_id}")
+def get_v2_job(job_id: str):
+    sup = _get_supervisor()
+    job = sup.store.get_job(job_id)
+    if not job:
+        return JSONResponse({"ok": False, "error": "Job not found"}, status_code=404)
+    return {"ok": True, "job": job}
+
+
+@app.get("/api/v2/jobs/{job_id}/events")
+async def stream_v2_job_events(job_id: str, after_id: int = 0):
+    """Server-Sent Events stream for durable multi-agent job progress."""
+    sup = _get_supervisor()
+    if not sup.store.get_job(job_id):
+        return JSONResponse({"ok": False, "error": "Job not found"}, status_code=404)
+
+    async def event_gen():
+        cursor = int(after_id)
+        terminal = {"COMPLETED", "NEEDS_HUMAN", "FAILED"}
+        while True:
+            events = sup.store.get_events(job_id, after_id=cursor)
+            for ev in events:
+                cursor = int(ev["id"])
+                yield f"id: {cursor}\nevent: {ev['event_type']}\ndata: {json.dumps(ev)}\n\n"
+            job = sup.store.get_job(job_id)
+            if job and job["state"] in terminal and not sup.store.get_events(job_id, after_id=cursor):
+                yield f"event: done\ndata: {json.dumps({'job_id': job_id, 'state': job['state']})}\n\n"
+                break
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@app.get("/api/v2/mcp/servers")
+def list_v2_mcp_servers():
+    """Return catalog of all 5 HCI_2.1 domain MCP servers, tools, and resources."""
+    sup = _get_supervisor()
+    servers = {
+        "vision": sup.vision_mcp,
+        "semantic": sup.semantic_mcp,
+        "geometry": sup.geometry_mcp,
+        "qa": sup.qa_mcp,
+        "mlops": sup.mlops_mcp,
+    }
+    return {
+        "ok": True,
+        "servers": {
+            key: {
+                "name": srv.name,
+                "version": srv.version,
+                "description": srv.description,
+                "tools": srv.list_tools(),
+                "resources": srv.list_resources(),
+                "rpc_url": f"/api/v2/mcp/{key}/rpc",
+            }
+            for key, srv in servers.items()
+        },
+    }
+
+
+@app.post("/api/v2/mcp/{server_name}/rpc")
+async def mcp_jsonrpc_gateway(server_name: str, request: Request):
+    """Streamable JSON-RPC 2.0 MCP gateway with per-token scope enforcement."""
+    sup = _get_supervisor()
+    registry = {
+        "vision": sup.vision_mcp,
+        "hci-vision-mcp": sup.vision_mcp,
+        "semantic": sup.semantic_mcp,
+        "hci-semantic-mcp": sup.semantic_mcp,
+        "geometry": sup.geometry_mcp,
+        "hci-geometry-ifc-mcp": sup.geometry_mcp,
+        "qa": sup.qa_mcp,
+        "hci-qa-mcp": sup.qa_mcp,
+        "mlops": sup.mlops_mcp,
+        "hci-mlops-mcp": sup.mlops_mcp,
+    }
+    target = registry.get(server_name)
+    if target is None:
+        return JSONResponse({"ok": False, "error": f"Unknown MCP server: {server_name}"}, status_code=404)
+
+    try:
+        auth_ctx = resolve_auth_context_from_token(_extract_bearer_token(request))
+    except AuthError as exc:
+        return JSONResponse({"ok": False, "error": exc.message, "error_code": exc.code}, status_code=403)
+
+    body = await request.json()
+    return target.handle_jsonrpc(body, auth=auth_ctx)
 

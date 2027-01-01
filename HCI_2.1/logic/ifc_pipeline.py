@@ -2188,7 +2188,15 @@ def associate_openings(graph_m: dict, doors: list[dict], wins: list[dict], H: in
     return result
 
 
-def write_ifc4(graph_m: dict, opening_map: dict, out_ifc: Path, basename: str) -> dict:
+def write_ifc4(
+    graph_m: dict,
+    opening_map: dict,
+    out_ifc: Path,
+    basename: str,
+    *,
+    ifc_props: dict | None = None,
+    include_spaces: bool = False,
+) -> dict:
     import ifcopenshell
     import ifcopenshell.guid
 
@@ -2468,6 +2476,95 @@ def write_ifc4(graph_m: dict, opening_map: dict, out_ifc: Path, basename: str) -
             RelatedElements=elements,
         )
 
+    space_count = 0
+    pset_count = 0
+    if ifc_props:
+        def _to_ifc_val(v):
+            if isinstance(v, bool):
+                return model.create_entity("IfcBoolean", v)
+            if isinstance(v, int):
+                return model.create_entity("IfcInteger", v)
+            if isinstance(v, float):
+                return model.create_entity("IfcReal", v)
+            return model.create_entity("IfcLabel", str(v))
+
+        def _attach_psets(target_entity, psets_dict):
+            nonlocal pset_count
+            for pset_name, props in (psets_dict or {}).items():
+                if not isinstance(props, dict) or not props:
+                    continue
+                single_vals = [
+                    model.create_entity(
+                        "IfcPropertySingleValue",
+                        Name=str(k),
+                        NominalValue=_to_ifc_val(val),
+                    )
+                    for k, val in props.items()
+                    if val is not None
+                ]
+                if not single_vals:
+                    continue
+                pset = model.create_entity(
+                    "IfcPropertySet",
+                    GlobalId=ifcopenshell.guid.new(),
+                    OwnerHistory=owner,
+                    Name=str(pset_name),
+                    HasProperties=single_vals,
+                )
+                model.create_entity(
+                    "IfcRelDefinesByProperties",
+                    GlobalId=ifcopenshell.guid.new(),
+                    OwnerHistory=owner,
+                    RelatedObjects=[target_entity],
+                    RelatingPropertyDefinition=pset,
+                )
+                pset_count += 1
+
+        spaces = []
+        door_entities = [e for e in elements if e.is_a("IfcDoor")]
+        win_entities = [e for e in elements if e.is_a("IfcWindow")]
+        wall_list = list(wall_entities.values())
+
+        for key, entry in ifc_props.items():
+            if not isinstance(entry, dict):
+                continue
+            cls_name = entry.get("cls_name")
+            psets_dict = entry.get("psets") or {}
+            idx = int(entry.get("idx", 1))
+            if cls_name == "Room" and include_spaces:
+                space = model.create_entity(
+                    "IfcSpace",
+                    GlobalId=ifcopenshell.guid.new(),
+                    OwnerHistory=owner,
+                    Name=key,
+                    LongName=entry.get("subtype") or key,
+                    ObjectPlacement=model.create_entity(
+                        "IfcLocalPlacement",
+                        PlacementRelTo=storey_pl,
+                        RelativePlacement=_new_world_pl(),
+                    ),
+                    CompositionType="ELEMENT",
+                    PredefinedType="INTERNAL",
+                )
+                spaces.append(space)
+                space_count += 1
+                _attach_psets(space, psets_dict)
+            elif cls_name == "Door" and 1 <= idx <= len(door_entities):
+                _attach_psets(door_entities[idx - 1], psets_dict)
+            elif cls_name == "Window" and 1 <= idx <= len(win_entities):
+                _attach_psets(win_entities[idx - 1], psets_dict)
+            elif cls_name == "Wall" and 1 <= idx <= len(wall_list):
+                _attach_psets(wall_list[idx - 1], psets_dict)
+
+        if spaces:
+            model.create_entity(
+                "IfcRelAggregates",
+                GlobalId=ifcopenshell.guid.new(),
+                OwnerHistory=owner,
+                RelatingObject=storey,
+                RelatedObjects=spaces,
+            )
+
     out_ifc.parent.mkdir(parents=True, exist_ok=True)
     model.write(str(out_ifc))
     return {
@@ -2476,6 +2573,8 @@ def write_ifc4(graph_m: dict, opening_map: dict, out_ifc: Path, basename: str) -
         "doors": door_count,
         "windows": win_count,
         "connected_junctions": junction_count,
+        "spaces": space_count,
+        "property_sets": pset_count,
     }
 
 
@@ -2486,6 +2585,8 @@ def generate_full_ifc(
     meters_per_pixel: float,
     work_dir: str | Path | None = None,
     scale_confidence: str = "low",
+    ifc_props: dict | None = None,
+    include_spaces: bool = False,
 ) -> dict:
     """
     End-to-end IFC generation from an image + YOLO-seg label file.
@@ -2518,7 +2619,14 @@ def generate_full_ifc(
         walls, W, H, float(meters_per_pixel), warnings, scale_confidence=scale_confidence
     )
     opening_map = associate_openings(graph_m, doors, wins, H, float(meters_per_pixel), warnings)
-    counts = write_ifc4(graph_m, opening_map, output_ifc, basename)
+    counts = write_ifc4(
+        graph_m,
+        opening_map,
+        output_ifc,
+        basename,
+        ifc_props=ifc_props,
+        include_spaces=include_spaces,
+    )
 
     # Optional debug sidecars (Windows-safe names: strip trailing spaces)
     if work_dir is not None:
@@ -2553,6 +2661,8 @@ def generate_full_ifc(
         "ifc_doors": counts["doors"],
         "ifc_windows": counts["windows"],
         "ifc_connected_junctions": counts.get("connected_junctions", 0),
+        "ifc_spaces": counts.get("spaces", 0),
+        "ifc_property_sets": counts.get("property_sets", 0),
         "mapping_success_rate": opening_map["mapping_success_rate"],
         "mapped_openings": opening_map["successfully_mapped"],
         "unmapped_openings": opening_map["unmapped_count"],

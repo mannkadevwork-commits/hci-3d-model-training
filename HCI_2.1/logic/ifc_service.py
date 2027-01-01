@@ -8,6 +8,7 @@ Orchestrator can share one entry point.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from logic.dataset_io import (
     ifc_file_path,
     ifc_output_dir,
     label_train_path,
+    metadata_dir,
     resolve_image_for_basename,
 )
 from logic.ifc_pipeline import generate_full_ifc
@@ -52,6 +54,8 @@ def generate_ifc_for_basename(
     meters_per_pixel: float | None = None,
     *,
     download_url: str | None = None,
+    attach_psets: bool = True,
+    include_spaces: bool = True,
 ) -> dict[str, Any]:
     """
     Generate IFC4 for an already-labelled floor plan.
@@ -80,8 +84,19 @@ def generate_ifc_for_basename(
         dataset_dir, basename, meters_per_pixel=meters_per_pixel
     )
 
-    # Use high scale confidence when mpp was explicitly provided (request or saved calibration)
-    scale_confidence = "high" if mpp_source in ("request", "manual_ui") else "low"
+    # Use high scale confidence when mpp was explicitly provided or calibrated from dimensions
+    scale_confidence = (
+        "high" if mpp_source in ("request", "manual_ui", "dimension_ocr", "vlm_calibration") else "low"
+    )
+
+    loaded_props: dict[str, Any] | None = None
+    if attach_psets:
+        props_path = metadata_dir(dataset_dir) / f"{basename}_ifc_props.json"
+        if props_path.is_file():
+            try:
+                loaded_props = json.loads(props_path.read_text(encoding="utf-8"))
+            except Exception:
+                loaded_props = None
 
     out_dir = ifc_output_dir(dataset_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -95,6 +110,8 @@ def generate_ifc_for_basename(
         meters_per_pixel=mpp,
         work_dir=work_dir,
         scale_confidence=scale_confidence,
+        ifc_props=loaded_props,
+        include_spaces=include_spaces and bool(loaded_props),
     )
     result["mpp_source"] = mpp_source
     result["download_url"] = (

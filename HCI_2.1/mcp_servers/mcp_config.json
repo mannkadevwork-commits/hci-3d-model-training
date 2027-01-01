@@ -1,0 +1,44 @@
+{
+  "mcpServers": {
+    "hci-vision-mcp": {
+      "command": "python3",
+      "args": ["-m", "mcp_servers.vision_server", "--transport", "stdio"],
+      "cwd": "${workspaceFolder}/HCI_2.1",
+      "env": {
+        "HCI21_ALLOW_ANY_PYTHON": "1"
+      }
+    },
+    "hci-semantic-mcp": {
+      "command": "python3",
+      "args": ["-m", "mcp_servers.semantic_server", "--transport", "stdio"],
+      "cwd": "${workspaceFolder}/HCI_2.1",
+      "env": {
+        "HCI21_ALLOW_ANY_PYTHON": "1"
+      }
+    },
+    "hci-geometry-ifc-mcp": {
+      "command": "python3",
+      "args": ["-m", "mcp_servers.geometry_ifc_server", "--transport", "stdio"],
+      "cwd": "${workspaceFolder}/HCI_2.1",
+      "env": {
+        "HCI21_ALLOW_ANY_PYTHON": "1"
+      }
+    },
+    "hci-qa-mcp": {
+      "command": "python3",
+      "args": ["-m", "mcp_servers.qa_server", "--transport", "stdio"],
+      "cwd": "${workspaceFolder}/HCI_2.1",
+      "env": {
+        "HCI21_ALLOW_ANY_PYTHON": "1"
+      }
+    },
+    "hci-mlops-mcp": {
+      "command": "python3",
+      "args": ["-m", "mcp_servers.mlops_server", "--transport", "stdio"],
+      "cwd": "${workspaceFolder}/HCI_2.1",
+      "env": {
+        "HCI21_ALLOW_ANY_PYTHON": "1"
+      }
+    }
+  }
+}
