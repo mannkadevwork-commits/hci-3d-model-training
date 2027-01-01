@@ -35,16 +35,17 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5vl:3b"
 DEFAULT_OLLAMA_KEEP_ALIVE = "60s"
 MAX_VLM_IMAGE_SIDE = 1280
+MAX_OLLAMA_IMAGE_SIDE = 672
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _prepare_image_jpeg_b64(img_path: Path) -> tuple[str, str, str]:
+def _prepare_image_jpeg_b64(img_path: Path, *, max_side: int = MAX_VLM_IMAGE_SIDE) -> tuple[str, str, str]:
     """
     Return (base64_str, mime_type, raw_sha256).
-    Downscales large images to <= 1280px JPEG Q85 when cv2/PIL is available
+    Downscales large images to <= max_side JPEG Q85 when cv2 is available
     to minimize VLM tokens and latency.
     """
     raw = img_path.read_bytes()
@@ -59,8 +60,8 @@ def _prepare_image_jpeg_b64(img_path: Path) -> tuple[str, str, str]:
         if img is not None:
             h, w = img.shape[:2]
             longest = max(h, w)
-            if longest > MAX_VLM_IMAGE_SIDE:
-                scale = MAX_VLM_IMAGE_SIDE / float(longest)
+            if longest > max_side:
+                scale = max_side / float(longest)
                 img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok:
@@ -170,7 +171,7 @@ def _call_gemini_free(img_b64: str, mime: str, prompt: str, *, timeout_s: float 
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
-def _call_local_ollama(img_b64: str, prompt: str, *, timeout_s: float = 120.0) -> dict[str, Any]:
+def _call_local_ollama(img_b64: str, prompt: str, *, timeout_s: float = 150.0) -> dict[str, Any]:
     base_url = os.environ.get("HCI21_OLLAMA_URL", DEFAULT_OLLAMA_URL).strip().rstrip("/")
     model = os.environ.get("HCI21_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
     keep_alive = os.environ.get("HCI21_OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE).strip() or DEFAULT_OLLAMA_KEEP_ALIVE
@@ -180,7 +181,7 @@ def _call_local_ollama(img_b64: str, prompt: str, *, timeout_s: float = 120.0) -
         "stream": False,
         "format": "json",
         "keep_alive": keep_alive,
-        "options": {"temperature": 0.1, "num_ctx": 4096},
+        "options": {"temperature": 0.1, "num_ctx": 3072, "num_predict": 1200},
         "messages": [
             {
                 "role": "user",
@@ -282,7 +283,8 @@ def analyze_floorplan_with_free_vlm(
             if cand == "gemini_free":
                 res = _call_gemini_free(img_b64, mime, prompt, timeout_s=timeout_s)
             else:
-                res = _call_local_ollama(img_b64, prompt, timeout_s=max(timeout_s, 60.0))
+                ol_b64, _, _ = _prepare_image_jpeg_b64(path, max_side=MAX_OLLAMA_IMAGE_SIDE)
+                res = _call_local_ollama(ol_b64, prompt, timeout_s=max(timeout_s, 150.0))
             if cache_file is not None:
                 cache_file.parent.mkdir(parents=True, exist_ok=True)
                 cache_file.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -299,5 +301,5 @@ def analyze_floorplan_with_free_vlm(
         "scale_clues": [],
         "room_texts": [],
         "errors": errors,
-        "note": "No free VLM provider available (set GEMINI_API_KEY or run local Ollama with qwen2.5vl:7b).",
+        "note": "No free VLM provider available (set GEMINI_API_KEY or run local Ollama with qwen2.5vl:3b).",
     }
