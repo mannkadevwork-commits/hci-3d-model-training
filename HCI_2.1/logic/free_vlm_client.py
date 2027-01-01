@@ -29,9 +29,11 @@ from typing import Any
 
 from logic.taxonomy_catalog import build_vlm_taxonomy_prompt, normalize_vlm_detection
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-3.1-flash-lite")
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_OLLAMA_MODEL = "qwen2.5vl:7b"
+DEFAULT_OLLAMA_MODEL = "qwen2.5vl:3b"
+DEFAULT_OLLAMA_KEEP_ALIVE = "60s"
 MAX_VLM_IMAGE_SIDE = 1280
 
 
@@ -118,20 +120,21 @@ def _normalize_vlm_response(raw_obj: dict[str, Any], *, provider: str, model: st
     }
 
 
-def _call_gemini_free(img_b64: str, mime: str, prompt: str, *, timeout_s: float = 45.0) -> dict[str, Any]:
+def _call_gemini_free(img_b64: str, mime: str, prompt: str, *, timeout_s: float = 60.0) -> dict[str, Any]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured")
 
-    model = os.environ.get("HCI21_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    preferred = os.environ.get("HCI21_GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    candidates_models = [preferred] + [m for m in GEMINI_FALLBACK_MODELS if m != preferred]
     payload = {
         "contents": [
             {
+                "role": "user",
                 "parts": [
                     {"text": prompt},
                     {"inline_data": {"mime_type": mime, "data": img_b64}},
-                ]
+                ],
             }
         ],
         "generationConfig": {
@@ -139,33 +142,45 @@ def _call_gemini_free(img_b64: str, mime: str, prompt: str, *, timeout_s: float 
             "responseMimeType": "application/json",
         },
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    encoded = json.dumps(payload).encode("utf-8")
+    last_err: Exception | None = None
+    for model in candidates_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        req = urllib.request.Request(
+            url,
+            data=encoded,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = ""
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                text = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+            parsed = _extract_json_object(text)
+            return _normalize_vlm_response(parsed, provider="gemini_free", model=model)
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code == 404:
+                continue
+            raise
+    raise RuntimeError(f"All Gemini models failed: {last_err}")
 
-    text = ""
-    candidates = data.get("candidates") or []
-    if candidates:
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        text = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
-    parsed = _extract_json_object(text)
-    return _normalize_vlm_response(parsed, provider="gemini_free", model=model)
 
-
-def _call_local_ollama(img_b64: str, prompt: str, *, timeout_s: float = 90.0) -> dict[str, Any]:
+def _call_local_ollama(img_b64: str, prompt: str, *, timeout_s: float = 120.0) -> dict[str, Any]:
     base_url = os.environ.get("HCI21_OLLAMA_URL", DEFAULT_OLLAMA_URL).strip().rstrip("/")
     model = os.environ.get("HCI21_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
+    keep_alive = os.environ.get("HCI21_OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE).strip() or DEFAULT_OLLAMA_KEEP_ALIVE
     url = f"{base_url}/api/chat"
     payload = {
         "model": model,
         "stream": False,
         "format": "json",
-        "options": {"temperature": 0.1},
+        "keep_alive": keep_alive,
+        "options": {"temperature": 0.1, "num_ctx": 4096},
         "messages": [
             {
                 "role": "user",
