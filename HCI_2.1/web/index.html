@@ -685,7 +685,7 @@ main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
                   title="Auto-labelling pipeline for Train Selected"
                   style="font-size:11px;padding:2px 6px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px">
                   <option value="parallel:auto">🤖 Parallel AI: Auto (Gemini -> Ollama)</option>
-                  <option value="parallel:gemini_free">🤖 Parallel AI: Gemini 3.5 Flash Lite</option>
+                  <option value="parallel:gemini_free">🤖 Parallel AI: Gemini 3 Flash</option>
                   <option value="parallel:local_ollama">🤖 Parallel AI: Local Ollama (Qwen2.5-VL 3B)</option>
                   <option value="local:">⚡ Local YOLO Only (3 classes)</option>
                 </select>
@@ -883,7 +883,7 @@ main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
             <select id="parallelVlmProvider" title="Free AI VLM provider for parallel 17-class check"
               style="font-size:11px;padding:2px 6px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px">
               <option value="auto">AI: Auto (Gemini -> Ollama)</option>
-              <option value="gemini_free">AI: Gemini 3.5 Flash Lite</option>
+              <option value="gemini_free">AI: Gemini 3 Flash</option>
               <option value="local_ollama">AI: Local Ollama (Qwen2.5-VL 3B)</option>
             </select>
             <button type="button" class="btn-primary" id="btnParallelAiFuse"
@@ -895,6 +895,10 @@ main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
             <button class="btn-danger" style="font-size:11px;padding:3px 8px" onclick="cancelDraw()" id="btnCancelDraw" style="display:none">✕ Cancel</button>
           </div>
           <div id="fusionStatusBanner" style="display:none;margin-bottom:6px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--surface2);font-size:12px;line-height:1.5"></div>
+          <details id="bimReportPanel" style="display:none;margin-bottom:8px;padding:8px 12px;border-radius:6px;border:1px solid var(--border);background:var(--surface2);font-size:12px;line-height:1.55">
+            <summary style="cursor:pointer;font-weight:600;color:var(--accent)">🏛 IFC4 Architectural Breakdown (Spatial Hierarchy, Structure, MEP &amp; Furniture)</summary>
+            <div id="bimReportBody" style="margin-top:8px;max-height:260px;overflow-y:auto"></div>
+          </details>
 
           <!-- Wall Annotation Standard (Phase 1 — guidance only; no draw/edit/API changes) -->
           <div id="correctWallAnnotationStandard" class="wall-std-panel" role="region" aria-labelledby="wallStdHeading">
@@ -5254,14 +5258,56 @@ async function loadFusionStatusBanner(basename) {
     const red = sc.conflict_review || 0;
     const overrides = sc.vlm_override || 0;
     el.innerHTML =
-      `<strong>🤖 Parallel AI Fusion (${d.vlm_provider || 'vlm'}):</strong> ` +
+      `<strong>🤖 Parallel AI Fusion (${d.vlm_provider || 'vlm'} / ${d.vlm_model || ''}):</strong> ` +
       `<span style="color:#4ade80;font-weight:600">🟢 ${green} Consensus</span> · ` +
       `<span style="color:#fbbf24;font-weight:600">🟠 ${amber} VLM Recovered/Override (${overrides} low-conf overrides)</span> · ` +
       `<span style="color:#f87171;font-weight:600">🔴 ${red} Conflicts</span> ` +
       `<span style="color:var(--text-dim)">(${d.total_fused || 0} total · ${d.needs_review_count || 0} to review)</span>`;
     el.style.display = 'block';
+    loadBimReportPanel(basename);
   } catch (e) {
     el.style.display = 'none';
+  }
+}
+
+async function loadBimReportPanel(basename) {
+  const panel = document.getElementById('bimReportPanel');
+  const body = document.getElementById('bimReportBody');
+  if (!panel || !body || !basename) return;
+  try {
+    const res = await fetch(API + '/api/v2/bim-report/' + encodeURIComponent(basename));
+    const d = await res.json();
+    if (!d.exists) { panel.style.display = 'none'; return; }
+    const u = d.unit_summary || {};
+    const sc = d.scale_calibration || {};
+    const spaces = (d.spatial_hierarchy && d.spatial_hierarchy.spaces) || [];
+    const fmtItems = (arr) => {
+      if (!arr || !arr.length) return '<span style="color:var(--text-dim)">None detected</span>';
+      const byGroup = {};
+      arr.forEach(it => {
+        const k = `${it.ifc_class}${it.subtype ? ' — ' + it.subtype : ''}`;
+        byGroup[k] = (byGroup[k] || 0) + 1;
+      });
+      return Object.entries(byGroup).map(([k, n]) => `<li><strong>${k}</strong> × ${n}</li>`).join('');
+    };
+    const spaceHtml = spaces.length
+      ? spaces.map(s => `<li><strong>${s.name || s.subtype || 'Space'}</strong>${s.dimensions_text ? ' (' + s.dimensions_text + ')' : ''}${s.subtype ? ' — <em>' + s.subtype + '</em>' : ''}</li>`).join('')
+      : '<li style="color:var(--text-dim)">No spaces extracted</li>';
+    const unitLine = u.unit_type
+      ? `<div style="margin-bottom:6px"><strong>Unit:</strong> ${u.unit_type}${u.rera_carpet_area_sqm ? ' · Carpet: ' + u.rera_carpet_area_sqm + ' m²' : ''}${u.balcony_area_sqm ? ' · Balcony: ' + u.balcony_area_sqm + ' m²' : ''}${sc.meters_per_pixel ? ' · <strong>Scale:</strong> ' + Number(sc.meters_per_pixel).toFixed(5) + ' m/px (' + (sc.source || 'calibrated') + ')' : ''}</div>`
+      : (sc.meters_per_pixel ? `<div style="margin-bottom:6px"><strong>Scale:</strong> ${Number(sc.meters_per_pixel).toFixed(5)} m/px (${sc.source || 'calibrated'})</div>` : '');
+    body.innerHTML =
+      unitLine +
+      `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">` +
+      `<div><strong>1. Spatial Hierarchy (IfcSpace)</strong><ul style="margin:4px 0 0 16px">${spaceHtml}</ul></div>` +
+      `<div><strong>2. Core Structure &amp; Openings</strong><ul style="margin:4px 0 0 16px">${fmtItems(d.core_structural)}</ul></div>` +
+      `<div><strong>3. Sanitary &amp; MEP Fixtures</strong><ul style="margin:4px 0 0 16px">${fmtItems(d.sanitary_mep)}</ul></div>` +
+      `<div><strong>4. Furniture &amp; Casework</strong><ul style="margin:4px 0 0 16px">${fmtItems(d.furniture_casework)}</ul></div>` +
+      `</div>`;
+    panel.style.display = 'block';
+    panel.open = true;
+  } catch (e) {
+    panel.style.display = 'none';
   }
 }
 

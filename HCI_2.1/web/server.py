@@ -400,20 +400,26 @@ def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local
                 _push(f"  SKIP: {basename} (image unreadable)")
                 continue
 
-            # Rebuild initial YOLO label lines from Branch A
+            # Rebuild initial YOLO label lines + real per-detection confidences from Branch A
             from auto_label import contour_to_yolo_seg
             img_h2, img_w2 = img.shape[:2]
             yolo_lines_a = []
+            yolo_confs_a = []
+            conf_map_a = labelled.get("_confidences") or {}
             for cls_name, contours in labelled.items():
                 if cls_name.startswith("_") or not isinstance(contours, list):
                     continue
                 cid = CLASS_IDS.get(cls_name)
                 if cid is None:
                     continue
-                for cnt in contours:
+                cls_confs = conf_map_a.get(cls_name) or []
+                for c_idx, cnt in enumerate(contours):
                     line = contour_to_yolo_seg(cnt, img_w2, img_h2, cid)
                     if line:
                         yolo_lines_a.append(line)
+                        # Tiled window contours have no box conf in conf_map -> conservative 0.20
+                        c_val = float(cls_confs[c_idx]) if c_idx < len(cls_confs) else (0.20 if cls_name == "Window" else 0.30)
+                        yolo_confs_a.append(c_val)
 
             # ── Parallel Consensus & 17-Class Ensemble Fusion ───────────
             fusion_result = None
@@ -423,16 +429,19 @@ def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local
                     parse_yolo_seg_lines,
                     persist_fused_outputs,
                 )
-                from logic.floor_plan_analyzer import estimate_scale_from_dimensions
+                from logic.floor_plan_analyzer import (
+                    estimate_scale_from_dimensions,
+                    estimate_scale_from_room_dimensions,
+                )
                 from logic.room_text_mapper import map_text_annotations
                 from logic.scale_calibration import save_scale
 
                 _push(
                     f"  [Branch B: Free AI VLM] {vlm_res.get('provider')}/{vlm_res.get('model')} "
-                    f"found {vlm_res.get('detection_count', 0)} elements "
+                    f"found {vlm_res.get('detection_count', 0)} elements, {len(vlm_res.get('spaces') or [])} spaces "
                     f"(cache_hit={vlm_res.get('cache_hit', False)})"
                 )
-                yolo_dets = parse_yolo_seg_lines(yolo_lines_a)
+                yolo_dets = parse_yolo_seg_lines(yolo_lines_a, confidences=yolo_confs_a)
                 fusion_result = fuse_detections(
                     yolo_dets,
                     vlm_res.get("detections") or [],
@@ -448,14 +457,16 @@ def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local
                     overwrite_labels=False,  # written cleanly below
                 )
                 label_lines = list(fusion_result.get("yolo_lines") or [])
-                # Rebuild OpenCV contours across ALL 17 fused classes for marked preview
-                fused_labelled: dict = {}
+                # Rebuild OpenCV contours + readable subtype/dimension display labels across ALL 17 fused classes
+                fused_labelled: dict = {"_display_labels": {}}
                 for item in fusion_result.get("items") or []:
                     cname = item["class_name"]
                     pts_px = [[int(round(px * img_w2)), int(round(py * img_h2))] for px, py in item["polygon_norm"]]
                     if len(pts_px) >= 3:
                         cnt = np.array(pts_px, dtype=np.int32).reshape(-1, 1, 2)
                         fused_labelled.setdefault(cname, []).append(cnt)
+                        disp = item.get("label_text") or item.get("subtype") or cname
+                        fused_labelled["_display_labels"][item["element_key"]] = disp
                 labelled = fused_labelled
                 sc = fusion_result.get("status_counts") or {}
                 _push(
@@ -464,26 +475,30 @@ def _autolabel_worker(selected_files: list = None, metadata_choice: str = "local
                     f"VLM Recovered={sc.get('vlm_recovered', 0)} | "
                     f"VLM Override={sc.get('vlm_override', 0)} | "
                     f"Conflicts={sc.get('conflict_review', 0)} | "
+                    f"Suppressed YOLO noise={fusion_result.get('suppressed_yolo_noise', 0)} | "
                     f"Classes={fusion_result.get('class_counts')}"
                 )
-                # Auto-calibrate scale if VLM extracted architectural dimension clues
-                if vlm_res.get("scale_clues"):
-                    try:
+                # Auto-calibrate scale from imperial/metric room dimensions first, then standalone dimension clues
+                dim_est = None
+                try:
+                    if vlm_res.get("spaces"):
+                        dim_est = estimate_scale_from_room_dimensions(vlm_res["spaces"], img_w2, img_h2)
+                    if dim_est is None and vlm_res.get("scale_clues"):
                         mapped_dims = map_text_annotations(vlm_res["scale_clues"])
                         dim_est = estimate_scale_from_dimensions(mapped_dims["dimensions"])
-                        if dim_est:
-                            save_scale(
-                                DATASET_DIR,
-                                basename,
-                                [0.0, 0.0],
-                                [1.0 / dim_est["meters_per_pixel"], 0.0],
-                                1.0,
-                                image_wh=[img_w2, img_h2],
-                                source=dim_est["source"],
-                            )
-                            _push(f"  📐 Auto-calibrated scale from VLM dimensions: mpp={dim_est['meters_per_pixel']}")
-                    except Exception:
-                        pass
+                    if dim_est:
+                        save_scale(
+                            DATASET_DIR,
+                            basename,
+                            [0.0, 0.0],
+                            [1.0 / dim_est["meters_per_pixel"], 0.0],
+                            1.0,
+                            image_wh=[img_w2, img_h2],
+                            source=dim_est["source"],
+                        )
+                        _push(f"  📐 Auto-calibrated scale ({dim_est['confidence']}): mpp={dim_est['meters_per_pixel']} ({dim_est['samples']} samples)")
+                except Exception:
+                    pass
             else:
                 if use_parallel_vlm and vlm_res and not vlm_res.get("ok"):
                     _push(f"  ⚠️ [Branch B: Free AI VLM] skipped: {vlm_res.get('note') or vlm_res.get('errors')}")
@@ -2817,6 +2832,21 @@ def get_v2_fusion_report(basename: str):
     if not fp.is_file():
         return {"ok": True, "exists": False, "basename": basename, "items": []}
     return {"ok": True, "exists": True, **json.loads(fp.read_text(encoding="utf-8"))}
+
+
+@app.get("/api/v2/bim-report/{basename}")
+def get_v2_bim_report(basename: str):
+    """Return structured 4-section IFC4 Architectural Breakdown (Spatial, Structural, MEP, Furniture)."""
+    if not _re.fullmatch(r"[A-Za-z0-9_\-]+", basename):
+        return JSONResponse({"ok": False, "error": "Invalid basename"}, status_code=400)
+    bp = DATASET_DIR / "metadata" / f"{basename}_bim_report.json"
+    if not bp.is_file():
+        return {"ok": True, "exists": False, "basename": basename}
+    doc = json.loads(bp.read_text(encoding="utf-8"))
+    sc = load_scale(DATASET_DIR, basename)
+    if sc:
+        doc["scale_calibration"] = sc
+    return {"ok": True, "exists": True, **doc}
 
 
 @app.post("/api/v2/fusion/{basename}/run")

@@ -150,6 +150,128 @@ def _snap_bbox_to_contour_if_possible(
         return rect
 
 
+def sanitize_vlm_detections(
+    norm_vlm: list[dict[str, Any]],
+    *,
+    wall_strip_thickness_norm: float = 0.016,
+) -> list[dict[str, Any]]:
+    """
+    Clean up raw VLM detections before fusion:
+      1. Decompose giant room-sized 'Wall' rectangles (min_side > 0.06 and aspect < 3.0)
+         into 4 thin perimeter wall strips instead of a solid slab over the whole room.
+      2. Deduplicate overlapping identical-class boxes (fixes small-VLM box repetition).
+    """
+    expanded: list[dict[str, Any]] = []
+    for det in norm_vlm or []:
+        bx = det["bbox_xyxy_norm"]
+        bw = max(1e-6, bx[2] - bx[0])
+        bh = max(1e-6, bx[3] - bx[1])
+        aspect = max(bw, bh) / min(bw, bh)
+        if det["class_name"] == "Wall" and min(bw, bh) > 0.06 and aspect < 3.0:
+            # Decompose whole-room wall box into 4 thin linear strips along its edges
+            x1, y1, x2, y2 = bx
+            t = min(wall_strip_thickness_norm, min(bw, bh) * 0.2)
+            strips = [
+                [x1, y1, x2, min(1.0, y1 + t)],           # top edge
+                [x1, max(0.0, y2 - t), x2, y2],           # bottom edge
+                [x1, y1, min(1.0, x1 + t), y2],           # left edge
+                [max(0.0, x2 - t), y1, x2, y2],           # right edge
+            ]
+            for sbx in strips:
+                copy = dict(det)
+                copy["bbox_xyxy_norm"] = [round(v, 6) for v in sbx]
+                copy["decomposed_from_room_box"] = True
+                expanded.append(copy)
+        else:
+            expanded.append(det)
+
+    # Deduplicate same-class overlapping boxes (keep highest confidence)
+    expanded.sort(key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
+    deduped: list[dict[str, Any]] = []
+    for det in expanded:
+        thresh = 0.55 if det["class_name"] == "Wall" else 0.72
+        if any(
+            d["class_id"] == det["class_id"] and _box_iou(d["bbox_xyxy_norm"], det["bbox_xyxy_norm"]) >= thresh
+            for d in deduped
+        ):
+            continue
+        deduped.append(det)
+    return deduped
+
+
+def build_bim_hierarchy_report(
+    basename: str,
+    fusion_result: dict[str, Any],
+    *,
+    vlm_meta: dict[str, Any] | None = None,
+    scale_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Build a structured 4-section IFC4 Architectural Breakdown matching standard BIM hierarchy:
+      1. Spatial Hierarchy Entities (IfcBuildingStorey, IfcSpace + printed dimensions & areas)
+      2. Core Architectural & Structural Elements (IfcWall, IfcDoor, IfcWindow, IfcSlab, IfcRailing, IfcColumn)
+      3. Sanitary & MEP Fixtures (IfcSanitaryTerminal, IfcElectricAppliance, IfcLightFixture, IfcEnergyConversionDevice)
+      4. Furniture & Casework (IfcFurnishingElement)
+    """
+    meta = vlm_meta or {}
+    items = fusion_result.get("items") or []
+
+    def _summarize(cls_names: set[str]) -> list[dict[str, Any]]:
+        out = []
+        for it in items:
+            if it["class_name"] in cls_names:
+                out.append(
+                    {
+                        "element_key": it.get("element_key"),
+                        "class_name": it["class_name"],
+                        "ifc_class": IFC_SCHEMA.get(it["class_name"], {}).get("ifc_class", f"Ifc{it['class_name']}"),
+                        "subtype": it.get("subtype") or "",
+                        "label_text": it.get("label_text") or "",
+                        "status": it.get("status"),
+                        "badge": it.get("badge"),
+                        "confidence": it.get("confidence"),
+                    }
+                )
+        return out
+
+    spaces = list(meta.get("spaces") or [])
+    if not spaces:
+        for it in items:
+            if it["class_name"] == "Room":
+                spaces.append(
+                    {
+                        "name": it.get("subtype") or it.get("element_key"),
+                        "subtype": it.get("subtype") or "",
+                        "dimensions_text": it.get("label_text") or "",
+                        "bbox_xyxy_norm": it.get("bbox_xyxy_norm"),
+                    }
+                )
+
+    return {
+        "basename": basename,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ifc_schema": "IFC4",
+        "vlm_provider": meta.get("provider"),
+        "vlm_model": meta.get("model"),
+        "unit_summary": meta.get("unit_summary") or {},
+        "scale_calibration": scale_info or {},
+        "spatial_hierarchy": {
+            "storey": "Ground Floor (IfcBuildingStorey)",
+            "spaces": spaces,
+            "space_count": len(spaces),
+        },
+        "core_structural": _summarize({"Wall", "Door", "Window", "Slab", "Roof", "Column", "Beam", "Stair", "Railing", "CurtainWall", "Covering"}),
+        "sanitary_mep": _summarize({"FlowTerminal", "ElectricAppliance", "LightFixture", "EnergyConversionDevice"}),
+        "furniture_casework": _summarize({"Furniture"}),
+        "summary_counts": {
+            "total_elements": fusion_result.get("total_fused", len(items)),
+            "class_counts": fusion_result.get("class_counts") or {},
+            "status_counts": fusion_result.get("status_counts") or {},
+            "suppressed_yolo_noise": fusion_result.get("suppressed_yolo_noise", 0),
+        },
+    }
+
+
 def fuse_detections(
     yolo_detections: list[dict[str, Any]],
     vlm_detections: list[dict[str, Any]],
@@ -164,17 +286,26 @@ def fuse_detections(
     Fuse YOLO-seg polygons and Free AI VLM detections into a unified 17-class output
     with per-object provenance, confidence tier, and IFC subtype/Pset metadata.
     """
-    norm_vlm: list[dict[str, Any]] = []
+    norm_vlm_raw: list[dict[str, Any]] = []
     for raw in vlm_detections or []:
         if "bbox_xyxy_norm" in raw and "class_id" in raw and "class_name" in raw:
-            norm_vlm.append(dict(raw))
+            norm_vlm_raw.append(dict(raw))
         else:
             n = normalize_vlm_detection(raw)
             if n is not None:
-                norm_vlm.append(n)
+                norm_vlm_raw.append(n)
+
+    norm_vlm = sanitize_vlm_detections(norm_vlm_raw)
+
+    # Detect broken/untrained YOLO checkpoint (0 Walls while VLM found >=2 Walls)
+    yolo_wall_count = sum(1 for y in (yolo_detections or []) if y.get("class_name") == "Wall")
+    vlm_wall_count = sum(1 for v in norm_vlm if v.get("class_name") == "Wall")
+    yolo_unreliable = yolo_wall_count == 0 and vlm_wall_count >= 2
+    eff_low_conf = max(yolo_low_conf_threshold, 0.55) if yolo_unreliable else yolo_low_conf_threshold
 
     used_vlm: set[int] = set()
     fused_items: list[dict[str, Any]] = []
+    suppressed_yolo_noise = 0
     counts_by_status = {
         "verified_consensus": 0,
         "vlm_override": 0,
@@ -217,8 +348,8 @@ def fuse_detections(
                 needs_review = False
                 note = f"YOLO + VLM agreed on {y_cls} (IoU={best_iou:.2f})"
                 pset_hints = vdet.get("pset_hints") or {}
-            elif auto_prefer_vlm_on_low_yolo_conf and y_conf < yolo_low_conf_threshold and v_conf >= 0.50:
-                # Approved Point 2 policy: auto-prefer VLM label when YOLO confidence < 0.25
+            elif auto_prefer_vlm_on_low_yolo_conf and y_conf < eff_low_conf and v_conf >= 0.50:
+                # Approved Point 2 policy: auto-prefer VLM label when YOLO confidence < threshold
                 status = "vlm_override"
                 badge = "amber"
                 final_cid, final_cls = v_cid, v_cls
@@ -227,7 +358,7 @@ def fuse_detections(
                 needs_review = True
                 note = (
                     f"Auto-preferred VLM '{v_cls}' (conf={v_conf:.2f}) over low-conf YOLO "
-                    f"'{y_cls}' (conf={y_conf:.2f} < {yolo_low_conf_threshold})"
+                    f"'{y_cls}' (conf={y_conf:.2f} < {eff_low_conf:.2f})"
                 )
                 pset_hints = vdet.get("pset_hints") or {}
             else:
@@ -250,6 +381,7 @@ def fuse_detections(
                     "class_id": final_cid,
                     "class_name": final_cls,
                     "subtype": final_sub,
+                    "label_text": vdet.get("label_text", ""),
                     "polygon_norm": poly,
                     "bbox_xyxy_norm": ydet["bbox_xyxy_norm"],
                     "confidence": final_conf,
@@ -269,6 +401,10 @@ def fuse_detections(
                 }
             )
         else:
+            # Suppress noisy unmatched YOLO predictions when YOLO checkpoint has 0 Walls (unreliable)
+            if yolo_unreliable and y_conf < 0.45:
+                suppressed_yolo_noise += 1
+                continue
             status = "yolo_only"
             badge = "green" if y_conf >= 0.45 else ("red" if y_conf < yolo_low_conf_threshold else "amber")
             counts_by_status[status] += 1
@@ -277,6 +413,7 @@ def fuse_detections(
                     "class_id": y_cid,
                     "class_name": y_cls,
                     "subtype": "",
+                    "label_text": "",
                     "polygon_norm": poly,
                     "bbox_xyxy_norm": ydet["bbox_xyxy_norm"],
                     "confidence": round(y_conf, 4),
@@ -306,6 +443,7 @@ def fuse_detections(
                 "class_id": v_cid,
                 "class_name": v_cls,
                 "subtype": vdet.get("subtype", ""),
+                "label_text": vdet.get("label_text", ""),
                 "polygon_norm": poly,
                 "bbox_xyxy_norm": vdet["bbox_xyxy_norm"],
                 "confidence": round(v_conf, 4),
@@ -362,6 +500,8 @@ def fuse_detections(
         "total_fused": len(fused_items),
         "class_counts": class_counters,
         "status_counts": counts_by_status,
+        "suppressed_yolo_noise": suppressed_yolo_noise,
+        "yolo_unreliable_guard_triggered": yolo_unreliable,
         "needs_review_count": sum(1 for i in fused_items if i["needs_review"]),
         "auto_verified_count": sum(1 for i in fused_items if not i["needs_review"]),
         "yolo_lines": yolo_lines,
@@ -428,6 +568,12 @@ def persist_fused_outputs(
     }
     fusion_path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
     out_paths["fusion_path"] = str(fusion_path)
+
+    # Save structured 4-section IFC Architectural Breakdown report
+    bim_report = build_bim_hierarchy_report(basename, fusion_result, vlm_meta=vlm_meta)
+    bim_path = meta_dir / f"{basename}_bim_report.json"
+    bim_path.write_text(json.dumps(bim_report, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_paths["bim_report_path"] = str(bim_path)
 
     return out_paths
 

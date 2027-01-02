@@ -300,12 +300,17 @@ def normalize_vlm_detection(raw: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def build_vlm_taxonomy_prompt() -> str:
-    """Build compact, deterministic JSON-output system/user prompt containing all 17 classes & 54 subtypes."""
+    """
+    Build a high-precision architectural BIM prompt containing all 17 IFC classes
+    and 54 subtypes from Correct Labels, plus structured spatial hierarchy,
+    imperial/metric room dimensions, and strict thin-wall-strip geometry rules.
+    """
     catalog = get_taxonomy_catalog()
     lines = [
-        "You are an architectural 2D floor-plan BIM analyst.",
-        "Detect ALL visible architectural, structural, opening, room, furniture, and MEP/sanitary elements in the floor plan.",
-        "Use ONLY the canonical IFC classes and subtypes below (matching the HCI_2.1 Correct Labels taxonomy):",
+        "You are a senior BIM Architect converting a 2D architectural floor plan into an IFC4 model.",
+        "Analyze the floor plan carefully and extract BOTH:",
+        "  (A) The complete Spatial Hierarchy & Architectural Inventory (unit type, RERA/floor areas, every room with its printed dimensions like 10'0\" x 12'0\", utility/cutout shafts, doors, windows, sanitary fixtures, appliances, and furniture).",
+        "  (B) Accurate 2D bounding boxes (bbox_norm_1000: [ymin, xmin, ymax, xmax] integers 0..1000) mapped strictly to the canonical HCI_2.1 Correct Labels taxonomy below:",
     ]
     for item in catalog["classes"]:
         subs = ", ".join(item["subtypes"]) if item["subtypes"] else "(no subtype)"
@@ -314,34 +319,67 @@ def build_vlm_taxonomy_prompt() -> str:
     lines.extend(
         [
             "",
-            "Return STRICT JSON only (no markdown prose) with this exact structure:",
+            "CRITICAL GEOMETRY RULES (FOLLOW STRICTLY):",
+            "1. WALLS (class_id=3): Emit INDIVIDUAL THIN LINEAR WALL SEGMENTS (horizontal or vertical strips along wall centerlines, thickness ~10-40 out of 1000, aspect ratio >= 4:1). NEVER put a single giant rectangle around an entire room as a Wall.",
+            "2. ROOMS (class_id=0): Emit one Room polygon/box for every named space (Living, Dining, Kitchen, M. Bedroom, Toilet, Balcony, Utility/Shaft) AND include its exact printed dimensions in `spaces` (e.g. \"10'0\\\" x 12'0\\\"\").",
+            "3. OPENINGS (Door=2, Window=1): Detect every swing/sliding door (including main entrance, bedroom, toilet, balcony doors) and every exterior glazed window.",
+            "4. STRUCTURE (Slab=4, Railing=9, Column=6): Include the overall apartment floor slab, balcony railing/parapet, and any structural columns.",
+            "5. SANITARY & MEP (FlowTerminal=15, ElectricAppliance=14, LightFixture=13): Detect WC/Toilet, Wash Basin, Kitchen Sink, Shower, Stove/Hob, Refrigerator, AC Unit, etc.",
+            "6. FURNITURE (Furniture=11): Detect Sofa, Coffee Table, Dining Table, Bed, Wardrobe, TV Unit, Kitchen Cabinetry/Countertops.",
+            "7. Do NOT duplicate the same box for multiple classes.",
+            "",
+            "Return STRICT JSON ONLY with this exact schema:",
             json.dumps(
                 {
+                    "unit_summary": {
+                        "unit_type": "1BHK - Type B (Series T21-06)",
+                        "rera_carpet_area_sqm": 45.43,
+                        "balcony_area_sqm": 1.95,
+                        "notes": "Brief summary of layout and cutout/utility shafts",
+                    },
+                    "spaces": [
+                        {
+                            "name": "Living",
+                            "subtype": "Living Room",
+                            "dimensions_text": "10'0\" x 12'0\"",
+                            "width_m": 3.05,
+                            "depth_m": 3.66,
+                            "bbox_norm_1000": [450, 540, 810, 815],
+                        }
+                    ],
                     "scale_clues": [
                         {
-                            "text": "3600 mm",
-                            "meters": 3.6,
-                            "bbox_norm_1000": [100, 100, 120, 460],
+                            "text": "10'0\" x 12'0\"",
+                            "meters": 3.05,
+                            "bbox_norm_1000": [450, 540, 810, 815],
                         }
                     ],
                     "room_texts": [
-                        {"text": "Master Bedroom", "bbox_norm_1000": [200, 150, 240, 350]}
+                        {"text": "LIVING 10'0\" x 12'0\"", "bbox_norm_1000": [450, 640, 480, 710]}
                     ],
                     "detections": [
                         {
                             "class_id": 3,
                             "class_name": "Wall",
                             "subtype": "Exterior",
-                            "bbox_norm_1000": [100, 100, 125, 900],
+                            "label_text": "Top Exterior Kitchen Wall",
+                            "bbox_norm_1000": [15, 400, 35, 700],
+                            "confidence": 0.94,
+                            "pset_hints": {"IsExternal": True, "LoadBearing": True},
+                        },
+                        {
+                            "class_id": 15,
+                            "class_name": "FlowTerminal",
+                            "subtype": "WC / Toilet",
+                            "label_text": "Water closet / toilet bowl",
+                            "bbox_norm_1000": [290, 290, 350, 345],
                             "confidence": 0.92,
-                            "pset_hints": {"IsExternal": True},
-                        }
+                            "pset_hints": {"SanitaryTerminalType": "TOILETPAN"},
+                        },
                     ],
                 },
                 indent=2,
             ),
-            "Coordinates in bbox_norm_1000 MUST be [ymin, xmin, ymax, xmax] integers from 0 to 1000.",
-            "Include Walls (class_id=3), Doors (2), Windows (1), Rooms (0), Furniture (11), FlowTerminal (15), ElectricAppliance (14), LightFixture (13), Stair (8), Column (6), and any other visible IFC classes.",
         ]
     )
     return "\n".join(lines)

@@ -2196,6 +2196,7 @@ def write_ifc4(
     *,
     ifc_props: dict | None = None,
     include_spaces: bool = False,
+    extended_elements_m: list[dict] | None = None,
 ) -> dict:
     import ifcopenshell
     import ifcopenshell.guid
@@ -2478,60 +2479,225 @@ def write_ifc4(
 
     space_count = 0
     pset_count = 0
-    if ifc_props:
-        def _to_ifc_val(v):
-            if isinstance(v, bool):
-                return model.create_entity("IfcBoolean", v)
-            if isinstance(v, int):
-                return model.create_entity("IfcInteger", v)
-            if isinstance(v, float):
-                return model.create_entity("IfcReal", v)
-            return model.create_entity("IfcLabel", str(v))
+    extended_counts: dict[str, int] = {}
 
-        def _attach_psets(target_entity, psets_dict):
-            nonlocal pset_count
-            for pset_name, props in (psets_dict or {}).items():
-                if not isinstance(props, dict) or not props:
-                    continue
-                single_vals = [
-                    model.create_entity(
-                        "IfcPropertySingleValue",
-                        Name=str(k),
-                        NominalValue=_to_ifc_val(val),
-                    )
-                    for k, val in props.items()
-                    if val is not None
-                ]
-                if not single_vals:
-                    continue
-                pset = model.create_entity(
-                    "IfcPropertySet",
+    def _to_ifc_val(v):
+        if isinstance(v, bool):
+            return model.create_entity("IfcBoolean", v)
+        if isinstance(v, int):
+            return model.create_entity("IfcInteger", v)
+        if isinstance(v, float):
+            return model.create_entity("IfcReal", v)
+        return model.create_entity("IfcLabel", str(v))
+
+    def _attach_psets(target_entity, psets_dict):
+        nonlocal pset_count
+        for pset_name, props in (psets_dict or {}).items():
+            if not isinstance(props, dict) or not props:
+                continue
+            single_vals = [
+                model.create_entity(
+                    "IfcPropertySingleValue",
+                    Name=str(k),
+                    NominalValue=_to_ifc_val(val),
+                )
+                for k, val in props.items()
+                if val is not None
+            ]
+            if not single_vals:
+                continue
+            pset = model.create_entity(
+                "IfcPropertySet",
+                GlobalId=ifcopenshell.guid.new(),
+                OwnerHistory=owner,
+                Name=str(pset_name),
+                HasProperties=single_vals,
+            )
+            model.create_entity(
+                "IfcRelDefinesByProperties",
+                GlobalId=ifcopenshell.guid.new(),
+                OwnerHistory=owner,
+                RelatedObjects=[target_entity],
+                RelatingPropertyDefinition=pset,
+            )
+            pset_count += 1
+
+    def _make_extruded_polygon(pts_m: list[list[float]], height: float, z0: float = 0.0):
+        clean_pts = [(float(p[0]), float(p[1])) for p in pts_m]
+        if len(clean_pts) < 3:
+            return None
+        if clean_pts[0] != clean_pts[-1]:
+            clean_pts.append(clean_pts[0])
+        ifc_pts = [model.create_entity("IfcCartesianPoint", Coordinates=pt) for pt in clean_pts]
+        poly = model.create_entity("IfcPolyline", Points=ifc_pts)
+        profile = model.create_entity("IfcArbitraryClosedProfileDef", ProfileType="AREA", OuterCurve=poly)
+        pos = model.create_entity(
+            "IfcAxis2Placement3D",
+            Location=model.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, float(z0))),
+        )
+        extrude_dir = model.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+        return model.create_entity(
+            "IfcExtrudedAreaSolid",
+            SweptArea=profile,
+            Position=pos,
+            ExtrudedDirection=extrude_dir,
+            Depth=float(max(0.02, height)),
+        )
+
+    def _element_elevation_height(cls_name: str, subtype: str) -> tuple[float, float]:
+        sub = (subtype or "").lower()
+        if cls_name == "Room":
+            return 0.0, WALL_H
+        if cls_name == "Slab":
+            return -0.15, 0.15
+        if cls_name == "Roof":
+            return WALL_H, 0.15
+        if cls_name in ("Column", "Stair", "CurtainWall"):
+            return 0.0, WALL_H
+        if cls_name == "Beam":
+            return WALL_H - 0.30, 0.30
+        if cls_name == "Railing":
+            return 0.0, 1.05
+        if cls_name == "Covering":
+            return 0.0, 0.02
+        if cls_name == "LightFixture":
+            return WALL_H - 0.10, 0.08
+        if cls_name == "Furniture":
+            if "wardrobe" in sub or "closet" in sub:
+                return 0.0, 2.10
+            if "bed" in sub:
+                return 0.0, 0.55
+            if "sofa" in sub or "chair" in sub:
+                return 0.0, 0.85
+            if "dining" in sub or "table" in sub:
+                return 0.0, 0.75
+            if "tv" in sub:
+                return 0.0, 0.60
+            return 0.0, 0.90
+        if cls_name == "FlowTerminal":
+            if "wc" in sub or "toilet" in sub:
+                return 0.0, 0.45
+            if "shower" in sub:
+                return 0.0, 2.10
+            return 0.0, 0.85
+        if cls_name == "ElectricAppliance":
+            if "fridge" in sub or "refrigerator" in sub:
+                return 0.0, 1.75
+            if "ac" in sub or "air" in sub:
+                return 2.30, 0.30
+            return 0.0, 0.85
+        return 0.0, 1.0
+
+    _EXTENDED_IFC_CLASS = {
+        "Room": "IfcSpace",
+        "Slab": "IfcSlab",
+        "Roof": "IfcRoof",
+        "Column": "IfcColumn",
+        "Beam": "IfcBeam",
+        "Stair": "IfcStair",
+        "Railing": "IfcRailing",
+        "CurtainWall": "IfcCurtainWall",
+        "Furniture": "IfcFurnishingElement",
+        "Covering": "IfcCovering",
+        "LightFixture": "IfcLightFixture",
+        "ElectricAppliance": "IfcElectricAppliance",
+        "FlowTerminal": "IfcSanitaryTerminal",
+        "EnergyConversionDevice": "IfcEnergyConversionDevice",
+    }
+
+    spaces = []
+    extra_contained = []
+    props_map = ifc_props or {}
+    created_space_keys: set[str] = set()
+
+    # 1. Extrude 3D geometry for all 14 extended IFC classes present in label_path
+    for item in extended_elements_m or []:
+        cls_name = item["class_name"]
+        ifc_type = _EXTENDED_IFC_CLASS.get(cls_name)
+        if not ifc_type:
+            continue
+        key = item["element_key"]
+        prop_entry = props_map.get(key) or {}
+        subtype = str(prop_entry.get("subtype") or item.get("subtype") or "")
+        z0, h_m = _element_elevation_height(cls_name, subtype)
+        solid = _make_extruded_polygon(item["polygon_m"], h_m, z0=z0)
+        if solid is None:
+            continue
+        loc = model.create_entity(
+            "IfcLocalPlacement",
+            PlacementRelTo=storey_pl,
+            RelativePlacement=_new_world_pl(),
+        )
+        if ifc_type == "IfcSpace":
+            ent = model.create_entity(
+                "IfcSpace",
+                GlobalId=ifcopenshell.guid.new(),
+                OwnerHistory=owner,
+                Name=key,
+                LongName=subtype or key,
+                ObjectPlacement=loc,
+                CompositionType="ELEMENT",
+                PredefinedType="INTERNAL",
+            )
+            assign_body(ent, solid)
+            spaces.append(ent)
+            created_space_keys.add(key)
+            space_count += 1
+            # Attach Qto_SpaceBaseQuantities (GrossFloorArea + Height)
+            area_m2 = float(item.get("area_m2") or 0.0)
+            if area_m2 > 0:
+                q_area = model.create_entity("IfcQuantityArea", Name="GrossFloorArea", AreaValue=round(area_m2, 3))
+                q_h = model.create_entity("IfcQuantityLength", Name="Height", LengthValue=round(h_m, 3))
+                qto = model.create_entity(
+                    "IfcElementQuantity",
                     GlobalId=ifcopenshell.guid.new(),
                     OwnerHistory=owner,
-                    Name=str(pset_name),
-                    HasProperties=single_vals,
+                    Name="Qto_SpaceBaseQuantities",
+                    Quantities=[q_area, q_h],
                 )
                 model.create_entity(
                     "IfcRelDefinesByProperties",
                     GlobalId=ifcopenshell.guid.new(),
                     OwnerHistory=owner,
-                    RelatedObjects=[target_entity],
-                    RelatingPropertyDefinition=pset,
+                    RelatedObjects=[ent],
+                    RelatingPropertyDefinition=qto,
                 )
-                pset_count += 1
+            if prop_entry.get("psets"):
+                _attach_psets(ent, prop_entry.get("psets"))
+        else:
+            ent = model.create_entity(
+                ifc_type,
+                GlobalId=ifcopenshell.guid.new(),
+                OwnerHistory=owner,
+                Name=f"{subtype} ({key})" if subtype else key,
+                ObjectPlacement=loc,
+            )
+            assign_body(ent, solid)
+            extra_contained.append(ent)
+            extended_counts[ifc_type] = extended_counts.get(ifc_type, 0) + 1
+            if prop_entry.get("psets"):
+                _attach_psets(ent, prop_entry.get("psets"))
 
-        spaces = []
+    if extra_contained:
+        model.create_entity(
+            "IfcRelContainedInSpatialStructure",
+            GlobalId=ifcopenshell.guid.new(),
+            RelatingStructure=storey,
+            RelatedElements=extra_contained,
+        )
+
+    if props_map:
         door_entities = [e for e in elements if e.is_a("IfcDoor")]
         win_entities = [e for e in elements if e.is_a("IfcWindow")]
         wall_list = list(wall_entities.values())
 
-        for key, entry in ifc_props.items():
+        for key, entry in props_map.items():
             if not isinstance(entry, dict):
                 continue
             cls_name = entry.get("cls_name")
             psets_dict = entry.get("psets") or {}
             idx = int(entry.get("idx", 1))
-            if cls_name == "Room" and include_spaces:
+            if cls_name == "Room" and include_spaces and key not in created_space_keys:
                 space = model.create_entity(
                     "IfcSpace",
                     GlobalId=ifcopenshell.guid.new(),
@@ -2556,14 +2722,14 @@ def write_ifc4(
             elif cls_name == "Wall" and 1 <= idx <= len(wall_list):
                 _attach_psets(wall_list[idx - 1], psets_dict)
 
-        if spaces:
-            model.create_entity(
-                "IfcRelAggregates",
-                GlobalId=ifcopenshell.guid.new(),
-                OwnerHistory=owner,
-                RelatingObject=storey,
-                RelatedObjects=spaces,
-            )
+    if spaces:
+        model.create_entity(
+            "IfcRelAggregates",
+            GlobalId=ifcopenshell.guid.new(),
+            OwnerHistory=owner,
+            RelatingObject=storey,
+            RelatedObjects=spaces,
+        )
 
     out_ifc.parent.mkdir(parents=True, exist_ok=True)
     model.write(str(out_ifc))
@@ -2575,6 +2741,7 @@ def write_ifc4(
         "connected_junctions": junction_count,
         "spaces": space_count,
         "property_sets": pset_count,
+        "extended_entities": extended_counts,
     }
 
 
@@ -2619,6 +2786,31 @@ def generate_full_ifc(
         walls, W, H, float(meters_per_pixel), warnings, scale_confidence=scale_confidence
     )
     opening_map = associate_openings(graph_m, doors, wins, H, float(meters_per_pixel), warnings)
+
+    # Extract all 14 extended IFC classes (Room, Slab, Roof, Column, Beam, Stair, Railing,
+    # CurtainWall, Furniture, Covering, LightFixture, ElectricAppliance, FlowTerminal, EnergyConversionDevice)
+    from config.classes import CLASS_IDS as _ALL_CLASS_IDS
+
+    mpp_f = float(meters_per_pixel)
+    extended_elements_m: list[dict] = []
+    for cname, cid in _ALL_CLASS_IDS.items():
+        if cid in (CLASS_WALL, CLASS_DOOR, CLASS_WINDOW):
+            continue
+        polys = yolo_polys(label_path, cid, W, H)
+        for idx, poly in enumerate(polys, start=1):
+            pts_m = [[p[0] * mpp_f, (H - p[1]) * mpp_f] for p in poly["points_px"]]
+            area_m2 = float(poly.get("area_px") or 0.0) * (mpp_f * mpp_f)
+            extended_elements_m.append(
+                {
+                    "class_id": cid,
+                    "class_name": cname,
+                    "idx": idx,
+                    "element_key": f"{cname}_{idx}",
+                    "polygon_m": pts_m,
+                    "area_m2": area_m2,
+                }
+            )
+
     counts = write_ifc4(
         graph_m,
         opening_map,
@@ -2626,6 +2818,7 @@ def generate_full_ifc(
         basename,
         ifc_props=ifc_props,
         include_spaces=include_spaces,
+        extended_elements_m=extended_elements_m,
     )
 
     # Optional debug sidecars (Windows-safe names: strip trailing spaces)
@@ -2663,6 +2856,7 @@ def generate_full_ifc(
         "ifc_connected_junctions": counts.get("connected_junctions", 0),
         "ifc_spaces": counts.get("spaces", 0),
         "ifc_property_sets": counts.get("property_sets", 0),
+        "ifc_extended_entities": counts.get("extended_entities", {}),
         "mapping_success_rate": opening_map["mapping_success_rate"],
         "mapped_openings": opening_map["successfully_mapped"],
         "unmapped_openings": opening_map["unmapped_count"],

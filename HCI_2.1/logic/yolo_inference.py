@@ -359,6 +359,7 @@ def run_yolo_inference(
                     if clean is None:
                         continue
                     labelled.setdefault(hci_name, []).append(clean)
+                    labelled.setdefault("_confidences", {}).setdefault(hci_name, []).append(box_conf)
                     line = contour_to_yolo_seg(clean, img_w, img_h, hci_cid)
                     if line:
                         label_lines.append(line)
@@ -387,6 +388,7 @@ def run_yolo_inference(
                 if clean is None:
                     continue
                 labelled.setdefault(hci_name, []).append(clean)
+                labelled.setdefault("_confidences", {}).setdefault(hci_name, []).append(box_conf)
                 line = contour_to_yolo_seg(clean, img_w, img_h, hci_cid)
                 if line:
                     label_lines.append(line)
@@ -484,39 +486,59 @@ def run_yolo_inference(
 
 
 def draw_detection_overlay(img: np.ndarray, labelled: dict) -> np.ndarray:
-    """Draw colored filled polygons + class labels (same style as /api/detect)."""
+    """Draw colored filled polygons + readable subtype/dimension pill labels."""
     vis = img.copy()
     img_h, img_w = img.shape[:2]
     max_dim = max(img_h, img_w)
-    font_scale = max(0.4, max_dim / 2500.0)
+    font_scale = max(0.38, min(0.65, max_dim / 2200.0))
     thick = max(1, int(max_dim * 0.002))
-    
-    for cls_name, contours in labelled.items():
-        if cls_name.startswith("_") or not isinstance(contours, list):
-            continue
+    display_labels = labelled.get("_display_labels") or {}
+
+    # Draw Room backgrounds first (lighter alpha) so Walls, Doors, Furniture draw crisply on top
+    ordered_keys = [k for k in labelled.keys() if not k.startswith("_") and isinstance(labelled[k], list)]
+    ordered_keys.sort(key=lambda k: (0 if k == "Room" else (1 if k in ("Slab", "Roof", "Covering") else 2)))
+
+    label_draw_queue: list[tuple[int, int, str, tuple[int, int, int]]] = []
+
+    for cls_name in ordered_keys:
+        contours = labelled[cls_name]
         hci_id = CLASS_IDS.get(cls_name, 3)
         color = HCI_COLORS.get(hci_id, (128, 128, 128))
-        for cnt in contours:
+        alpha = 0.16 if cls_name in ("Room", "Slab", "Roof") else 0.34
+        for idx, cnt in enumerate(contours):
             if cnt is None or len(cnt) < 3:
                 continue
             mask = np.zeros((img_h, img_w), dtype=np.uint8)
             cv2.drawContours(mask, [cnt], -1, 255, -1)
             overlay = vis.copy()
             overlay[mask > 0] = color
-            vis = cv2.addWeighted(overlay, 0.3, vis, 0.7, 0)
+            vis = cv2.addWeighted(overlay, alpha, vis, 1.0 - alpha, 0)
             cv2.drawContours(vis, [cnt], -1, color, thick)
+            # Skip repetitive text clutter on tiny wall strips
+            if cls_name == "Wall":
+                continue
             M = cv2.moments(cnt)
             if M["m00"] > 0:
                 cx = int(M["m10"] / M["m00"])
                 cy = int(M["m01"] / M["m00"])
-                cv2.putText(
-                    vis,
-                    cls_name,
-                    (cx, cy),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale,
-                    color,
-                    thick,
-                    cv2.LINE_AA,
-                )
+                tag = display_labels.get(f"{cls_name}_{idx + 1}") or cls_name
+                label_draw_queue.append((cx, cy, tag, color))
+
+    # Draw crisp dark pill labels on top of all polygons
+    for cx, cy, tag, color in label_draw_queue:
+        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+        x0 = max(2, min(img_w - tw - 8, cx - tw // 2))
+        y0 = max(th + 6, min(img_h - 4, cy))
+        cv2.rectangle(vis, (x0 - 3, y0 - th - 4), (x0 + tw + 4, y0 + 3), (20, 20, 24), -1)
+        cv2.rectangle(vis, (x0 - 3, y0 - th - 4), (x0 + tw + 4, y0 + 3), color, 1)
+        cv2.putText(
+            vis,
+            tag,
+            (x0, y0 - 1),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            (245, 245, 250),
+            1,
+            cv2.LINE_AA,
+        )
     return vis

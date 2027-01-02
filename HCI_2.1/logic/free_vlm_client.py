@@ -29,13 +29,14 @@ from typing import Any
 
 from logic.taxonomy_catalog import build_vlm_taxonomy_prompt, normalize_vlm_detection
 
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-3.1-flash-lite")
+DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+GEMINI_FALLBACK_MODELS = ("gemini-3-flash-preview", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5vl:3b"
 DEFAULT_OLLAMA_KEEP_ALIVE = "60s"
 MAX_VLM_IMAGE_SIDE = 1280
 MAX_OLLAMA_IMAGE_SIDE = 672
+VLM_PROMPT_VERSION = "v2_bim_hierarchy"
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -106,13 +107,55 @@ def _normalize_vlm_response(raw_obj: dict[str, Any], *, provider: str, model: st
         if norm is not None:
             dets.append(norm)
 
+    # Ensure every named space in `spaces` also appears as a Room (class_id=0) detection
+    spaces_clean: list[dict[str, Any]] = []
+    existing_room_boxes = [d["bbox_xyxy_norm"] for d in dets if d["class_name"] == "Room"]
+    for sp in raw_obj.get("spaces") or []:
+        if not isinstance(sp, dict):
+            continue
+        sp_norm = normalize_vlm_detection(
+            {
+                "class_id": 0,
+                "class_name": "Room",
+                "subtype": sp.get("subtype") or sp.get("name") or "",
+                "label_text": f"{sp.get('name') or sp.get('subtype') or 'Room'} {sp.get('dimensions_text') or ''}".strip(),
+                "bbox_norm_1000": sp.get("bbox_norm_1000"),
+                "bbox_xyxy_norm": sp.get("bbox_xyxy_norm"),
+                "confidence": sp.get("confidence", 0.92),
+            }
+        )
+        entry = {
+            "name": str(sp.get("name") or sp.get("subtype") or "Room").strip(),
+            "subtype": str(sp.get("subtype") or sp.get("name") or "").strip(),
+            "dimensions_text": str(sp.get("dimensions_text") or "").strip(),
+            "width_m": sp.get("width_m"),
+            "depth_m": sp.get("depth_m"),
+            "bbox_xyxy_norm": sp_norm["bbox_xyxy_norm"] if sp_norm else None,
+        }
+        spaces_clean.append(entry)
+        if sp_norm is not None:
+            # Add Room detection if not already covered by an identical box
+            bx = sp_norm["bbox_xyxy_norm"]
+            dup = any(
+                abs(bx[0] - eb[0]) < 0.04 and abs(bx[1] - eb[1]) < 0.04
+                and abs(bx[2] - eb[2]) < 0.04 and abs(bx[3] - eb[3]) < 0.04
+                for eb in existing_room_boxes
+            )
+            if not dup:
+                dets.append(sp_norm)
+                existing_room_boxes.append(bx)
+
+    unit_summary = raw_obj.get("unit_summary") if isinstance(raw_obj.get("unit_summary"), dict) else {}
     scale_clues = raw_obj.get("scale_clues") if isinstance(raw_obj.get("scale_clues"), list) else []
     room_texts = raw_obj.get("room_texts") if isinstance(raw_obj.get("room_texts"), list) else []
     return {
         "ok": True,
         "provider": provider,
         "model": model,
+        "prompt_version": VLM_PROMPT_VERSION,
         "cache_hit": cache_hit,
+        "unit_summary": unit_summary,
+        "spaces": spaces_clean,
         "detections": dets,
         "detection_count": len(dets),
         "scale_clues": scale_clues,
@@ -258,7 +301,7 @@ def analyze_floorplan_with_free_vlm(
     cache_file: Path | None = None
     if dataset_dir is not None:
         cache_dir = Path(dataset_dir) / "metadata" / "_vlm_cache"
-        cache_file = cache_dir / f"{digest}_{mode}.json"
+        cache_file = cache_dir / f"{digest}_{mode}_{VLM_PROMPT_VERSION}.json"
         if use_cache and cache_file.is_file():
             try:
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))

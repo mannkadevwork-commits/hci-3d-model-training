@@ -245,6 +245,61 @@ class TestParallelFreeAiFusion(unittest.TestCase):
         self.assertEqual(fused["status_counts"]["vlm_recovered"], 3)
         self.assertEqual(len(fused["yolo_lines"]), 3)
 
+    def test_wall_strip_decomposition_noise_suppression_and_imperial_room_scale(self):
+        from logic.ensemble_fusion import build_bim_hierarchy_report, sanitize_vlm_detections
+        from logic.floor_plan_analyzer import estimate_scale_from_room_dimensions, parse_room_dimension_pair_m
+
+        # 1. Imperial room dimension parser (Birla Trimaya style)
+        pair = parse_room_dimension_pair_m("10'0\" x 12'0\"")
+        self.assertIsNotNone(pair)
+        self.assertAlmostEqual(pair[0], 3.048, places=2)
+        self.assertAlmostEqual(pair[1], 3.6576, places=2)
+
+        est = estimate_scale_from_room_dimensions(
+            [
+                {"name": "Living", "dimensions_text": "10'0\" x 12'0\"", "bbox_xyxy_norm": [0.5, 0.4, 0.8048, 0.76576]},
+                {"name": "Toilet", "dimensions_text": "4'11\" x 7'1\"", "bbox_xyxy_norm": [0.2, 0.2, 0.3499, 0.4159]},
+            ],
+            image_w=1000,
+            image_h=1000,
+        )
+        self.assertIsNotNone(est)
+        self.assertEqual(est["confidence"], "high")
+        self.assertAlmostEqual(est["meters_per_pixel"], 0.01, places=3)
+
+        # 2. Whole-room VLM wall box gets decomposed into 4 thin strips + duplicate removed
+        giant_wall = normalize_vlm_detection(
+            {"class_id": 3, "class_name": "Wall", "subtype": "Exterior", "bbox_norm_1000": [100, 100, 500, 500], "confidence": 0.9}
+        )
+        dup_wall = normalize_vlm_detection(
+            {"class_id": 3, "class_name": "Wall", "subtype": "Exterior", "bbox_norm_1000": [100, 100, 500, 500], "confidence": 0.85}
+        )
+        sanitized = sanitize_vlm_detections([giant_wall, dup_wall])
+        self.assertEqual(len(sanitized), 4)
+        for s in sanitized:
+            bx = s["bbox_xyxy_norm"]
+            self.assertLessEqual(min(bx[2] - bx[0], bx[3] - bx[1]), 0.02)
+
+        # 3. Broken-YOLO noise guard suppresses low-conf YOLO false positives when YOLO has 0 Walls
+        noisy_yolo = parse_yolo_seg_lines(
+            ["1 0.70 0.70 0.75 0.70 0.75 0.75 0.70 0.75"],
+            confidences=[0.22],
+        )
+        fused = fuse_detections(noisy_yolo, [giant_wall])
+        self.assertTrue(fused["yolo_unreliable_guard_triggered"])
+        self.assertEqual(fused["suppressed_yolo_noise"], 1)
+        self.assertEqual(fused["class_counts"].get("Wall"), 4)
+
+        # 4. Structured 4-section BIM report
+        rep = build_bim_hierarchy_report(
+            "birla_test",
+            fused,
+            vlm_meta={"provider": "gemini_free", "model": "gemini-3-flash-preview", "spaces": [{"name": "Living", "dimensions_text": "10'0\" x 12'0\""}]},
+            scale_info=est,
+        )
+        self.assertEqual(rep["spatial_hierarchy"]["space_count"], 1)
+        self.assertEqual(len(rep["core_structural"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
